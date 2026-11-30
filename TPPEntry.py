@@ -679,6 +679,18 @@ TP_PLUGIN_STATES = {
         'desc': "TikTok | Session Top Chatter Messages",
         'default': "0"
     },
+    'Stream Uptime': {
+        'category': "main",
+        'id': PLUGIN_ID + ".state.streamUptime",
+        'desc': "TikTok | Stream Uptime (seconds)",
+        'default': "0"
+    },
+    'Stream Uptime Formatted': {
+        'category': "main",
+        'id': PLUGIN_ID + ".state.streamUptimeFormatted",
+        'desc': "TikTok | Stream Uptime (HH:MM:SS)",
+        'default': "00:00:00"
+    },
 
     # Live Goals
     'Goal Diamonds Target': {

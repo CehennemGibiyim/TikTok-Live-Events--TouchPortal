@@ -869,6 +869,17 @@ class TikTok_Client:
             self._compute_progress(self.current_likes, self.goals["Likes"]),
         )
 
+    def _update_stream_uptime(self) -> None:
+        """Publish elapsed stream uptime in seconds (and a formatted HH:MM:SS string)."""
+        if not getattr(self, "session_started_at", None):
+            return
+        elapsed = int(max(0, time.time() - self.session_started_at))
+        _safe_update_state(f"{PLUGIN_ID}.state.streamUptime", elapsed)
+        _safe_update_state(
+            f"{PLUGIN_ID}.state.streamUptimeFormatted",
+            f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}",
+        )
+
     def set_goal(self, goal_type: str, target: int) -> None:
         normalized = (goal_type or "").strip().capitalize()
         if normalized not in self.goals:
@@ -1623,6 +1634,7 @@ class TikTok_Client:
         vc = getattr(event, "viewer_count", 0) or 0
         self._record_analytics_point(int(vc))
         _safe_update_state(f"{PLUGIN_ID}.state.viewer_count", vc)
+        self._update_stream_uptime()
         top_viewers = getattr(event, "top_viewers", None) or []
         for idx in range(1, 6):
             if idx <= len(top_viewers):

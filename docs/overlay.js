@@ -38,6 +38,7 @@
   const fxCanvas = document.getElementById("fxCanvas");
   const statsBar = document.getElementById("statsBar");
   const goalBarBox = document.getElementById("goalBarBox");
+  const ovUptime = document.getElementById("ovUptime");
   const ovGoalText = document.getElementById("ovGoalText");
   const ovGoalFill = document.getElementById("ovGoalFill");
   const multiGoalExtra = document.getElementById("multiGoalExtra");
@@ -64,6 +65,7 @@
 
   if (hideSet.has("fx") && fxCanvas) fxCanvas.classList.add("hidden");
   if (hideSet.has("stats")) statsBar.classList.add("hidden");
+  if (hideSet.has("uptime") && ovUptime) ovUptime.parentElement.classList.add("hidden");
   if (hideSet.has("goals")) goalBarBox.classList.add("hidden");
   if (hideSet.has("poll")) pollCard.classList.add("hidden");
   if (hideSet.has("pinned")) pinnedCard.classList.add("hidden");
@@ -349,6 +351,7 @@
     document.getElementById("ovViewers").textContent = snap.metrics?.viewers ?? "0";
     document.getElementById("ovLikes").textContent = snap.metrics?.likes ?? "0";
     document.getElementById("ovDiamonds").textContent = snap.metrics?.totalDiamonds ?? "0";
+    if (ovUptime) ovUptime.textContent = snap.metrics?.streamUptimeFormatted ?? "00:00:00";
 
     if (!hideSet.has("goals") && snap.goals?.diamonds) {
       const d = snap.goals.diamonds;
@@ -509,7 +512,7 @@
     if (!connected) {
       if (params.get("demo") === "1") {
         renderSnapshot({
-          metrics: { viewers: "128", likes: "3450", totalDiamonds: "450" },
+          metrics: { viewers: "128", likes: "3450", totalDiamonds: "450", streamUptimeFormatted: "01:23:45" },
           goals: { diamonds: { current: 450, target: 1000, progress: 45 } },
           poll: { active: true, question: "Sıradaki oyun?", option1: "Valorant", option1Pct: 65, option2: "CS2", option2Pct: 35, totalVotes: 20 },
           leaderboard: { topGifters: [{ name: "ZeynepTR", diamonds: 450 }] },

@@ -879,6 +879,7 @@ class TikTok_Client:
             f"{PLUGIN_ID}.state.streamUptimeFormatted",
             f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}",
         )
+        _safe_update_state(f"{PLUGIN_ID}.state.streamPeakViewers", self.peak_viewers)
 
     def set_goal(self, goal_type: str, target: int) -> None:
         normalized = (goal_type or "").strip().capitalize()

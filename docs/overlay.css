@@ -44,10 +44,58 @@ html, body {
   border: 1px solid rgba(255, 255, 255, 0.14);
   backdrop-filter: blur(8px);
   border-radius: 999px;
-  padding: 6px 14px;
+  padding: 8px 16px;
   font-size: 0.9rem;
   width: fit-content;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.stats-pill span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.stats-pill strong {
+  font-variant-numeric: tabular-nums;
+  min-width: 2.2ch;
+}
+
+.stats-pill span:hover {
+  opacity: 0.85;
+}
+
+/* Uptime: mono font, daha küçük */
+.stats-pill span:nth-child(4) strong {
+  font-family: var(--font-mono, monospace);
+  font-size: 0.85rem;
+}
+
+/* Peak viewers: crown rengi */
+.stats-pill span:nth-child(5) {
+  color: #ffd166;
+}
+
+/* Overlay kök konteyner: genişletilmiş max-width */
+.overlay-root {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  max-width: 520px;
+}
+
+/* Tema: minimal stats-pill */
+body.theme-minimal .stats-pill span:nth-child(4) strong {
+  color: #e2e8f0;
+}
+
+/* Tema: neon stats-pill */
+body.theme-neon .stats-pill span:nth-child(4) strong {
+  color: #25f4ee;
 }
 
 .alert-popup {

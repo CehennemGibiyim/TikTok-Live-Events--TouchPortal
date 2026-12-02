@@ -277,6 +277,7 @@ class DashboardStore:
                 "commentsPerMin": states_copy.get(f"{PLUGIN_ID}.state.session.CommentsPerMin", "0") or "0",
                 "likesPerMin": states_copy.get(f"{PLUGIN_ID}.state.session.LikesPerMin", "0") or "0",
                 "streamUptimeFormatted": states_copy.get(f"{PLUGIN_ID}.state.streamUptimeFormatted", "00:00:00"),
+                "peakViewers": states_copy.get(f"{PLUGIN_ID}.state.streamPeakViewers", "0"),
             },
             "goals": {
                 "diamonds": _goal_entry("Diamonds", cur_diamonds),

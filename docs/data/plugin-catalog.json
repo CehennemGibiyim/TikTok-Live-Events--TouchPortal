@@ -252,6 +252,12 @@
           "type": "text",
           "desc": "TikTok | Stream Uptime (HH:MM:SS)",
           "default": "00:00:00"
+        },
+        {
+          "id": "gitago.TikTokLive.state.streamPeakViewers",
+          "type": "text",
+          "desc": "TikTok | Stream Peak Viewers",
+          "default": "0"
         }
       ],
       "events": [
@@ -2348,7 +2354,7 @@
   "stats": {
     "categoriesCount": 34,
     "actionsCount": 22,
-    "statesCount": 212,
+    "statesCount": 213,
     "eventsCount": 28
   }
 }

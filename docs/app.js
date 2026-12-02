@@ -32,6 +32,7 @@
       commentsPerMin: "0",
       likesPerMin: "0",
       streamUptimeFormatted: "00:00:00",
+      peakViewers: "0",
     },
     goals: {
       diamonds: { current: 0, target: 1000, progress: 0 },
@@ -84,6 +85,7 @@
       metricLpm: "Beğeni / Dk",
       metricChannel: "Aktif Kanal",
       metricUptime: "Yayın Süresi",
+      metricPeakViewers: "Zirve İzleyici",
       chatPanelTitle: "Son 5 Sohbet Mesajı",
       topViewersTitle: "Top 5 İzleyici",
       goalsTitle: "Yayın Hedefleri (Live Goals)",
@@ -201,6 +203,7 @@
       metricLpm: "Likes / Min",
       metricChannel: "Active Channel",
       metricUptime: "Stream Uptime",
+      metricPeakViewers: "Peak Viewers",
       chatPanelTitle: "Last 5 Chat Messages",
       topViewersTitle: "Top 5 Viewers",
       goalsTitle: "Live Goals",
@@ -327,6 +330,7 @@
     metricLpm: document.getElementById("metricLpm"),
     metricChannel: document.getElementById("metricChannel"),
     metricUptime: document.getElementById("metricUptime"),
+    metricPeakViewers: document.getElementById("metricPeakViewers"),
     chatList: document.getElementById("chatList"),
     topViewersList: document.getElementById("topViewersList"),
     goalDiamondsText: document.getElementById("goalDiamondsText"),
@@ -1096,6 +1100,7 @@
     els.metricLpm.textContent = snap.metrics?.likesPerMin ?? "0";
     els.metricChannel.textContent = snap.username || "—";
     els.metricUptime.textContent = snap.metrics?.streamUptimeFormatted ?? "00:00:00";
+    els.metricPeakViewers.textContent = snap.metrics?.peakViewers ?? "0";
     renderGoals(snap.goals);
     renderLeaderboard(snap.leaderboard);
     renderPoll(snap.poll);

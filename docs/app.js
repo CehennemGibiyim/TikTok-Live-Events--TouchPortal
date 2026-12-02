@@ -86,6 +86,7 @@
       metricChannel: "Aktif Kanal",
       metricUptime: "Yayın Süresi",
       metricPeakViewers: "Zirve İzleyici",
+      metricTotalMessages: "Toplam Mesaj",
       chatPanelTitle: "Son 5 Sohbet Mesajı",
       topViewersTitle: "Top 5 İzleyici",
       goalsTitle: "Yayın Hedefleri (Live Goals)",
@@ -93,6 +94,11 @@
       goalFollowers: "👤 Takipçi Hedefi",
       goalLikes: "❤️ Beğeni Hedefi",
       updateGoalsBtn: "Hedefleri Güncelle",
+      quickActionsTitle: "Hızlı Eylemler",
+      quickConnect: "Bağlan",
+      quickDisconnect: "Bağlantıyı Kes",
+      quickClear: "Oturumu Temizle",
+      quickDemo: "Demo Olay Gönder",
       leaderboardTitle: "Oturum Lider Tablosu & Ses / TTS",
       ttsLabel: "Sohbet TTS",
       ttsCmdOnlyLabel: "Sadece !tts",
@@ -204,6 +210,7 @@
       metricChannel: "Active Channel",
       metricUptime: "Stream Uptime",
       metricPeakViewers: "Peak Viewers",
+      metricTotalMessages: "Total Messages",
       chatPanelTitle: "Last 5 Chat Messages",
       topViewersTitle: "Top 5 Viewers",
       goalsTitle: "Live Goals",
@@ -211,6 +218,11 @@
       goalFollowers: "👤 Follower Goal",
       goalLikes: "❤️ Like Goal",
       updateGoalsBtn: "Update Goals",
+      quickActionsTitle: "Quick Actions",
+      quickConnect: "Connect",
+      quickDisconnect: "Disconnect",
+      quickClear: "Clear Session",
+      quickDemo: "Send Demo Event",
       leaderboardTitle: "Session Leaderboard & Audio / TTS",
       ttsLabel: "Chat TTS",
       ttsCmdOnlyLabel: "Only !tts",
@@ -331,6 +343,11 @@
     metricChannel: document.getElementById("metricChannel"),
     metricUptime: document.getElementById("metricUptime"),
     metricPeakViewers: document.getElementById("metricPeakViewers"),
+    metricTotalMessages: document.getElementById("metricTotalMessages"),
+    quickConnectBtn: document.getElementById("quickConnectBtn"),
+    quickDisconnectBtn: document.getElementById("quickDisconnectBtn"),
+    quickClearBtn: document.getElementById("quickClearBtn"),
+    quickDemoBtn: document.getElementById("quickDemoBtn"),
     chatList: document.getElementById("chatList"),
     topViewersList: document.getElementById("topViewersList"),
     goalDiamondsText: document.getElementById("goalDiamondsText"),
@@ -1101,6 +1118,7 @@
     els.metricChannel.textContent = snap.username || "—";
     els.metricUptime.textContent = snap.metrics?.streamUptimeFormatted ?? "00:00:00";
     els.metricPeakViewers.textContent = snap.metrics?.peakViewers ?? "0";
+    els.metricTotalMessages.textContent = snap.analytics?.totalMessages ?? "0";
     renderGoals(snap.goals);
     renderLeaderboard(snap.leaderboard);
     renderPoll(snap.poll);
@@ -1627,6 +1645,119 @@
         showToast("Oturum verileri temizlendi.");
       } else {
         showToast(data.error || "Oturum temizlenemedi.");
+      }
+    } catch {
+      showToast("Sunucuyla iletişim kurulamadı.");
+    }
+  });
+
+  els.quickConnectBtn.addEventListener("click", async () => {
+    const username = els.usernameInput.value.trim();
+    if (!username) {
+      showToast("Lütfen bir TikTok kullanıcı adı girin.");
+      return;
+    }
+    if (!isLiveBackend) {
+      localDemoState.username = username;
+      showToast("Statik modda Demo Simülasyonu başlatıldı.");
+      runBrowserDemoBurst();
+      return;
+    }
+    try {
+      const resp = await fetch(apiUrl("/api/connect"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.snapshot) {
+        renderSnapshot(data.snapshot);
+        showToast(`${username} kanalına bağlanılıyor...`);
+      } else {
+        showToast(data.error || "Bağlantı başlatılamadı.");
+      }
+    } catch {
+      showToast("Sunucuya bağlanırken ağ hatası oluştu.");
+    }
+  });
+
+  els.quickDisconnectBtn.addEventListener("click", async () => {
+    if (!isLiveBackend) {
+      updateStatusBadge("Disconnected");
+      showToast("Demo bağlantısı durduruldu.");
+      return;
+    }
+    try {
+      const resp = await fetch(apiUrl("/api/disconnect"), { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.snapshot) {
+        renderSnapshot(data.snapshot);
+        showToast("Bağlantı kesildi.");
+      } else {
+        showToast(data.error || "Bağlantı kesilemedi.");
+      }
+    } catch {
+      showToast("Sunucuyla iletişim kurulamadı.");
+    }
+  });
+
+  els.quickClearBtn.addEventListener("click", async () => {
+    if (!isLiveBackend) {
+      localDemoState.messages = [];
+      localDemoState.topViewers = [];
+      localDemoState.events = [];
+      localDemoState.lastError = "";
+      localDemoState.metrics = {
+        viewers: "0",
+        likes: "0",
+        followers: "0",
+        shareUrl: "",
+        totalDiamonds: "0",
+        commentsPerMin: "0",
+        likesPerMin: "0",
+      };
+      localDemoState.goals.diamonds.current = 0;
+      localDemoState.goals.diamonds.progress = 0;
+      localDemoState.goals.followers.current = 0;
+      localDemoState.goals.followers.progress = 0;
+      localDemoState.goals.likes.current = 0;
+      localDemoState.goals.likes.progress = 0;
+      localDemoState.leaderboard = { topGifters: [], topChatters: [] };
+      localDemoState.poll = { active: false, question: "", option1: "Valorant", option1Votes: 0, option1Pct: 0, option2: "CS2", option2Pct: 0, totalVotes: 0 };
+      localDemoState.giveaway = { active: false, keyword: "!katil", entriesCount: 0, winner: "", winnerUserId: "" };
+      localDemoState.moderation.filteredCount = 0;
+      renderSnapshot(localDemoState);
+      showToast("Demo oturumu temizlendi.");
+      return;
+    }
+    try {
+      const resp = await fetch(apiUrl("/api/clear"), { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.snapshot) {
+        renderSnapshot(data.snapshot);
+        showToast("Oturum verileri temizlendi.");
+      } else {
+        showToast(data.error || "Oturum temizlenemedi.");
+      }
+    } catch {
+      showToast("Sunucuyla iletişim kurulamadı.");
+    }
+  });
+
+  els.quickDemoBtn.addEventListener("click", async () => {
+    if (!isLiveBackend) {
+      runBrowserDemoBurst();
+      showToast("Demo olaylar üretildi.");
+      return;
+    }
+    try {
+      const resp = await fetch(apiUrl("/api/demo"), { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.snapshot) {
+        renderSnapshot(data.snapshot);
+        showToast("Python sunucusu üzerinden demo olaylar gönderildi.");
+      } else {
+        showToast(data.error || "Demo olay gönderilemedi.");
       }
     } catch {
       showToast("Sunucuyla iletişim kurulamadı.");

@@ -13,16 +13,18 @@ import mimetypes
 import os
 import queue
 import random
+import socket
 import sys
 import threading
 import time
 import types
+import uuid
 from argparse import ArgumentParser
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import main as plugin_main
 from TPPEntry import PLUGIN_ID
@@ -46,6 +48,13 @@ def _resolve_docs_dir() -> str:
 
 
 DOCS_DIR = _resolve_docs_dir()
+MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
+
+
+class RequestBodyError(Exception):
+    def __init__(self, message: str, status: int = HTTPStatus.BAD_REQUEST) -> None:
+        super().__init__(message)
+        self.status = int(status)
 
 
 class DashboardStore:
@@ -53,12 +62,16 @@ class DashboardStore:
 
     def __init__(self, client: plugin_main.TikTok_Client) -> None:
         self.client = client
+        self.instance_id = uuid.uuid4().hex
         self._lock = threading.Lock()
         self.states: Dict[str, str] = {
             f"{PLUGIN_ID}.state.plugin_status": "Disconnected",
         }
         self.recent_events: deque = deque(maxlen=50)
+        self._event_seq: int = 0
         self._subscribers: List[queue.Queue] = []
+        self._connections = set()
+        self._closed = False
 
     def on_state_update(self, state_id: str, value: str) -> None:
         now_ts = time.strftime("%H:%M:%S")
@@ -91,8 +104,15 @@ class DashboardStore:
                 "loyaltyQuery",
                 "giftAlert",
                 "messagePinned",
+                "customCommandTriggered",
+                "timerAnnouncement",
+                "wheelSpun",
+                "rewardRedeemed",
+                "welcomeTriggered",
             }:
                 event_record = self._build_event_record(short_key, now_ts)
+                self._event_seq += 1
+                event_record["id"] = self._event_seq
                 self.recent_events.appendleft(event_record)
 
             subs = list(self._subscribers)
@@ -200,16 +220,58 @@ class DashboardStore:
             except queue.Empty:
                 pass
 
+    def register_connection(self, connection: socket.socket) -> None:
+        with self._lock:
+            if self._closed:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            else:
+                self._connections.add(connection)
+
+    def unregister_connection(self, connection: socket.socket) -> None:
+        with self._lock:
+            self._connections.discard(connection)
+
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=200)
         with self._lock:
-            self._subscribers.append(q)
+            if self._closed:
+                q.put_nowait(None)
+            else:
+                self._subscribers.append(q)
         return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._lock:
             if q in self._subscribers:
                 self._subscribers.remove(q)
+
+    def close(self) -> None:
+        """Wake and detach every SSE subscriber before the HTTP socket closes."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            subscribers = list(self._subscribers)
+            connections = list(self._connections)
+            self._subscribers.clear()
+            self._connections.clear()
+        for q in subscribers:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def clear_events(self) -> None:
         with self._lock:
@@ -264,9 +326,11 @@ class DashboardStore:
         )
 
         return {
+            "instanceId": self.instance_id,
             "status": states_copy.get(f"{PLUGIN_ID}.state.plugin_status", "Disconnected"),
             "username": self.client.Username or "",
             "isAlive": bool(self.client.isalive),
+            "sessionActive": bool(getattr(self.client, "_session_active", False)),
             "lastError": getattr(self.client, "last_error", ""),
             "metrics": {
                 "viewers": states_copy.get(f"{PLUGIN_ID}.state.viewer_count", "0") or "0",
@@ -388,7 +452,8 @@ def run_demo_burst(client: plugin_main.TikTok_Client) -> None:
             )
         )
 
-    asyncio.run(_emit())
+    with client.demo_event_context():
+        asyncio.run(_emit())
 
 
 def _load_catalog_safe(docs_dir: str) -> Dict[str, Any]:
@@ -414,6 +479,16 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
 
     class DashboardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            store.register_connection(self.connection)
+
+        def finish(self) -> None:
+            try:
+                super().finish()
+            finally:
+                store.unregister_connection(self.connection)
 
         def log_message(self, format: str, *args: Any) -> None:
             plugin_main.g_log.debug("WebServer: " + (format % args))
@@ -446,16 +521,32 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
         def _read_json_body(self) -> Dict[str, Any]:
             try:
                 length = int(self.headers.get("Content-Length", "0") or 0)
-            except ValueError:
-                return {}
-            if length <= 0 or length > 1_048_576:
+            except ValueError as exc:
+                raise RequestBodyError("Invalid Content-Length") from exc
+            if length < 0:
+                raise RequestBodyError("Invalid Content-Length")
+            if length > MAX_JSON_BODY_BYTES:
+                # Drain the declared body before answering.  Otherwise a client
+                # still writing a large restore can see a broken pipe instead of
+                # the useful 413 JSON response.
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                self.close_connection = True
+                raise RequestBodyError("JSON body is too large (maximum 16 MiB)", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            if length == 0:
                 return {}
             raw = self.rfile.read(length)
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-                return parsed if isinstance(parsed, dict) else {}
-            except Exception:
-                return {}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RequestBodyError("Request body must be valid JSON") from exc
+            if not isinstance(parsed, dict):
+                raise RequestBodyError("Request body must be a JSON object")
+            return parsed
 
         def do_OPTIONS(self) -> None:
             self.send_response(HTTPStatus.NO_CONTENT)
@@ -468,6 +559,16 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
 
             if path == "/api/health":
                 self._send_json({"ok": True, "mode": "live-server", "authRequired": bool(expected_token)})
+                return
+            if path in {
+                "/api/status",
+                "/api/export.json",
+                "/api/export.csv",
+                "/api/sessions.csv",
+                "/api/backup.json",
+                "/api/events",
+            } and not self._is_authorized():
+                self._send_json({"ok": False, "error": "Unauthorized (missing or invalid X-API-Token)"}, HTTPStatus.UNAUTHORIZED)
                 return
             if path == "/api/catalog":
                 self._send_json(catalog_cache)
@@ -548,6 +649,24 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
             self._serve_static(path)
 
         def do_POST(self) -> None:
+            try:
+                self._do_POST()
+            except RequestBodyError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, exc.status)
+            except (TypeError, ValueError) as exc:
+                # Bad numeric fields are client errors, not a dropped HTTP
+                # connection.  Keep the message useful for form validation.
+                self._send_json({"ok": False, "error": f"Invalid value: {exc}"}, HTTPStatus.BAD_REQUEST)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                plugin_main.g_log.error(f"Web POST {self.path} failed: {exc}")
+                try:
+                    self._send_json({"ok": False, "error": "Internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _do_POST(self) -> None:
             path = urlparse(self.path).path
             body = self._read_json_body()
 
@@ -754,10 +873,10 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                     if not cmd or not resp:
                         self._send_json({"ok": False, "error": "command and response are required"}, HTTPStatus.BAD_REQUEST)
                         return
-                    try:
-                        cd = int(body.get("cooldown") or 5)
-                    except (TypeError, ValueError):
-                        cd = 5
+                    raw_cooldown = body.get("cooldown", 5)
+                    cd = 5 if raw_cooldown in (None, "") else int(raw_cooldown)
+                    if cd < 0:
+                        raise ValueError("cooldown must be >= 0")
                     store.client.save_custom_command(cmd, resp, cd, bool(body.get("showOverlay", True)))
                 elif action == "delete":
                     cmd = str(body.get("command") or "").strip().lstrip("!")
@@ -806,7 +925,11 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
             if path == "/api/sessions":
                 action = str(body.get("action") or "save").strip().lower()
                 if action == "save":
-                    store.client.save_current_session()
+                    try:
+                        store.client.save_current_session(require_active=True)
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+                        return
                 elif action == "delete":
                     sid = str(body.get("id") or "").strip()
                     if sid:
@@ -879,7 +1002,13 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                         self._send_json({"ok": False, "error": "redemption not found"}, HTTPStatus.BAD_REQUEST)
                         return
                 elif action == "clear_redemptions":
-                    store.client.db.clear_redemptions()
+                    try:
+                        store.client.db.clear_redemptions()
+                    except ValueError as exc:
+                        # A paid pending row without its loyalty account cannot be
+                        # refunded safely. Preserve the queue and report a state conflict.
+                        self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+                        return
                 else:
                     self._send_json({"ok": False, "error": "invalid rewards action"}, HTTPStatus.BAD_REQUEST)
                     return
@@ -928,6 +1057,8 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                 while True:
                     try:
                         item = q.get(timeout=15)
+                        if item is None:
+                            break
                         msg = json.dumps(item, ensure_ascii=False)
                         self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
                         self.wfile.flush()
@@ -940,14 +1071,28 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                 store.unsubscribe(q)
 
         def _serve_static(self, req_path: str) -> None:
-            rel = "index.html" if req_path in ("", "/") else req_path.lstrip("/")
-            norm = os.path.normpath(os.path.join(docs_dir, rel))
-            if not norm.startswith(os.path.abspath(docs_dir)):
+            rel = "index.html" if req_path in ("", "/") else unquote(req_path).lstrip("/")
+            docs_root = os.path.realpath(docs_dir)
+
+            def contained(path: str) -> bool:
+                try:
+                    return os.path.commonpath((docs_root, os.path.realpath(path))) == docs_root
+                except ValueError:
+                    return False
+
+            if "\x00" in rel:
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            norm = os.path.realpath(os.path.join(docs_root, rel))
+            if not contained(norm):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
 
             if os.path.isdir(norm):
-                norm = os.path.join(norm, "index.html")
+                norm = os.path.realpath(os.path.join(norm, "index.html"))
+                if not contained(norm):
+                    self.send_error(HTTPStatus.FORBIDDEN)
+                    return
 
             if not os.path.isfile(norm):
                 # Allow serving root TikTokLive.png as fallback
@@ -972,6 +1117,18 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
     return DashboardHandler
 
 
+class DashboardHTTPServer(ThreadingHTTPServer):
+    """HTTP server which retires persistent connections with its store."""
+
+    def __init__(self, server_address, handler_cls, store: DashboardStore) -> None:
+        self.dashboard_store = store
+        super().__init__(server_address, handler_cls)
+
+    def server_close(self) -> None:
+        self.dashboard_store.close()
+        super().server_close()
+
+
 def start_web_server(
     host: str = "0.0.0.0",
     port: int = 8080,
@@ -985,7 +1142,7 @@ def start_web_server(
 
     handler_cls = create_handler(store, auth_token=auth_token)
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((host, port), handler_cls)
+    server = DashboardHTTPServer((host, port), handler_cls, store)
     return server, store
 
 

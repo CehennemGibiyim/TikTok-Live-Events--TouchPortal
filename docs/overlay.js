@@ -104,6 +104,7 @@
 
   let apiBase = customBackend || ".";
   let backendInstanceId = "";
+  const retiredBackendInstanceIds = new Set();
   let snapshotInitialized = false;
   let eventsInitialized = false;
   const seenEventKeys = new Set();
@@ -441,10 +442,18 @@
 
   function renderSnapshot(snap) {
     const nextInstanceId = String(snap.instanceId || "");
+    // HTTP responses and SSE frames can arrive out of order across a restart.
+    // A UUID never legitimately becomes current again, so late frames from a
+    // retired process must not switch the overlay back or replay its events.
+    if (nextInstanceId && retiredBackendInstanceIds.has(nextInstanceId)) return;
     const backendRestarted = Boolean(backendInstanceId && nextInstanceId && backendInstanceId !== nextInstanceId);
     if (backendRestarted) {
       // Event and alert sequence numbers restart at zero with the Python process.
       // Drop the old source's dedup state and queued work before accepting its replacement.
+      retiredBackendInstanceIds.add(backendInstanceId);
+      while (retiredBackendInstanceIds.size > 32) {
+        retiredBackendInstanceIds.delete(retiredBackendInstanceIds.values().next().value);
+      }
       seenEventKeys.clear();
       eventsInitialized = false;
       lastGiftAlertSeq = 0;

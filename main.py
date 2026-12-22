@@ -58,6 +58,7 @@ from TikTokLive.types.events import (
 from TPPEntry import PLUGIN_ID, PLUGIN_NAME, TP_PLUGIN_INFO, __version__
 from obs_client import OBSWebSocketClient
 from storage import StreamDatabase
+from tiktok_compat import normalize_comment, normalize_follow, normalize_gift, normalize_like
 from update_check import GITHUB_PLUGIN_NAME, GITHUB_USER_NAME, plugin_update_check
 
 # When this file is executed as a script, web_server.py must not import a
@@ -401,6 +402,15 @@ class TikTok_Client:
         else:
             _safe_update_state(f"{PLUGIN_ID}.state.loyalty.Top1User", "")
             _safe_update_state(f"{PLUGIN_ID}.state.loyalty.Top1Points", "0")
+
+    def _sync_persistent_states(self) -> None:
+        """Publish configuration restored from SQLite after a TP reconnect."""
+        for goal_type, target in self.goals.items():
+            _safe_update_state(f"{PLUGIN_ID}.state.goal.{goal_type}Target", target)
+        self._update_goal_progress()
+        _safe_update_state(f"{PLUGIN_ID}.state.chat.SlowModeSec", self.slow_mode_sec)
+        _safe_update_state(f"{PLUGIN_ID}.state.automation.WebhookStatus", self.webhook_status)
+        self._sync_loyalty_top_states()
 
     def _award_loyalty(self, user, points: int, msg_delta: int = 0, like_delta: int = 0, diamond_delta: int = 0) -> None:
         if self.is_demo_event or user is None or points <= 0:
@@ -752,7 +762,16 @@ class TikTok_Client:
         return red
 
     def resolve_redemption(self, redemption_id: str, status: str = "done") -> bool:
-        return self.db.update_redemption_status(redemption_id, status)
+        updated = self.db.update_redemption_status(redemption_id, status)
+        if updated:
+            # Cancellation refunds points; keep TouchPortal in sync with the
+            # same committed balance exposed by the web snapshot.
+            self._sync_loyalty_top_states()
+        return updated
+
+    def clear_redemptions(self) -> None:
+        self.db.clear_redemptions()
+        self._sync_loyalty_top_states()
 
     def process_next_redemption(self) -> Optional[Dict[str, object]]:
         # The dashboard shows newest first; the TouchPortal action must process
@@ -884,6 +903,7 @@ class TikTok_Client:
         # Storage validates and merges every section in one SQLite transaction.
         # Only after that commit do we copy the normalized values into memory.
         counts = self.db.import_backup(data)
+        self._sync_loyalty_top_states()
         if data.get("settings"):
             goals = self.db.get_setting("goals", {})
             if isinstance(goals, dict):
@@ -1788,6 +1808,7 @@ class TikTok_Client:
 
     async def on_comment(self, event: CommentEvent) -> None:
         """Called when a comment is received."""
+        event = normalize_comment(event)
         user = getattr(event, "user", None)
         user_info = getattr(user, "info", None) if user else None
         nickname = getattr(user, "nickname", "") if user else ""
@@ -1827,12 +1848,14 @@ class TikTok_Client:
 
     async def on_follow(self, event: FollowEvent) -> None:
         """When a user follows the stream."""
+        event = normalize_follow(event)
         user_id = getattr(getattr(event, "user", None), "user_id", "?")
         g_log.debug(f"{user_id} followed!")
         await self.update_states_from_events(event, "Follower")
 
     async def on_like(self, event: LikeEvent) -> None:
         """When a user likes the stream."""
+        event = normalize_like(event)
         user_id = getattr(getattr(event, "user", None), "user_id", "?")
         g_log.debug(f"{user_id} liked the stream {event.likes} times, total likes: {event.total_likes}")
         await self.update_states_from_events(event, "Like")
@@ -1857,6 +1880,7 @@ class TikTok_Client:
 
     async def on_gift(self, event: GiftEvent) -> None:
         """When a gift is sent to user."""
+        event = normalize_gift(event)
         gift = getattr(event, "gift", None)
         gift_info = getattr(gift, "info", None) if gift else None
         user_id = getattr(getattr(event, "user", None), "user_id", "?")
@@ -2051,13 +2075,21 @@ def handleSettings(settings, on_connect: bool = False) -> None:
 
     if "Big Gift Diamond Threshold" in parsed:
         try:
-            tk.big_gift_threshold = max(1, int(parsed.get("Big Gift Diamond Threshold") or 100))
+            raw_threshold = parsed.get("Big Gift Diamond Threshold")
+            threshold_missing = raw_threshold is None or (
+                isinstance(raw_threshold, str) and not raw_threshold.strip()
+            )
+            tk.big_gift_threshold = max(1, int(100 if threshold_missing else raw_threshold))
         except (TypeError, ValueError):
             pass
 
     if "Chat Command Cooldown (sec)" in parsed:
         try:
-            tk.command_cooldown = max(0.0, float(parsed.get("Chat Command Cooldown (sec)") or 3))
+            raw_cooldown = parsed.get("Chat Command Cooldown (sec)")
+            cooldown_missing = raw_cooldown is None or (
+                isinstance(raw_cooldown, str) and not raw_cooldown.strip()
+            )
+            tk.command_cooldown = max(0.0, float(3 if cooldown_missing else raw_cooldown))
         except (TypeError, ValueError):
             pass
 
@@ -2108,6 +2140,9 @@ def onConnect(data):
     g_log.info(f"Connected to TP v{data.get('tpVersionString', '?')}, plugin v{data.get('pluginVersion', '?')}.")
     g_log.debug(f"Connection: {data}")
     tk.set_status("Disconnected")
+    # Persistent balances and configuration must also be reflected in
+    # TouchPortal after a restart, before any new live event arrives.
+    tk._sync_persistent_states()
 
     if settings := data.get("settings"):
         handleSettings(settings, True)

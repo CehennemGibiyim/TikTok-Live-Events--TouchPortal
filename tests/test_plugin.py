@@ -1,4 +1,5 @@
 import asyncio
+import glob
 import json
 import os
 import re
@@ -91,11 +92,14 @@ class TestEntryDefinition(unittest.TestCase):
             for event in cat.get("events", []):
                 entry_ids.add(event["id"])
 
-        with zipfile.ZipFile("Sample-Pages/TiktTok-Live-sample.tpz2", "r") as z:
-            data = z.read("data.json").decode("utf-8")
-        refs = sorted(set(re.findall(r"gitago\.TikTokLive\.[a-zA-Z0-9_.]+", data)))
-        missing = [r for r in refs if r not in entry_ids]
-        self.assertEqual(missing, [])
+        sample_paths = sorted(glob.glob("Sample-Pages/*.tpz2"))
+        self.assertTrue(sample_paths, "No TouchPortal sample pages found")
+        for sample_path in sample_paths:
+            with self.subTest(sample=sample_path), zipfile.ZipFile(sample_path, "r") as z:
+                data = z.read("data.json").decode("utf-8")
+                refs = sorted(set(re.findall(r"gitago\.TikTokLive\.[a-zA-Z0-9_.]+", data)))
+                missing = [r for r in refs if r not in entry_ids]
+                self.assertEqual(missing, [])
 
         # Ensure orphan message_0 and top_viewer_0 are gone
         self.assertNotIn("gitago.TikTokLive.state.message_0.Username", entry_ids)

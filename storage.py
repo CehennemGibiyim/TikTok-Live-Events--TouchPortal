@@ -13,6 +13,10 @@ from typing import Any, Dict, List, Optional
 DEFAULT_DB_PATH = os.path.join(os.getcwd(), "data", "stream_data.db")
 
 
+class LoyaltyAccountMissingError(ValueError):
+    """A paid redemption cannot be refunded without its loyalty account."""
+
+
 class StreamDatabase:
     """Thread-safe SQLite helper for loyalty points and gift trigger rules."""
 
@@ -832,12 +836,19 @@ class StreamDatabase:
                 # row.  Never silently lose a refund because that exact key no
                 # longer exists after an import or older-version migration.
                 loyalty = self._find_loyalty_row(conn, str(row["user_key"]))
+                cost = max(0, int(row["cost"] or 0))
                 if loyalty is None:
-                    return False
-                conn.execute(
-                    "UPDATE loyalty_points SET points = points + ?, updated_at = ? WHERE user_key = ?",
-                    (max(0, int(row["cost"] or 0)), time.time(), loyalty["user_key"]),
-                )
+                    if cost:
+                        # Do not invent a replacement balance or mark the request
+                        # cancelled: the caller must restore the account first.
+                        raise LoyaltyAccountMissingError(
+                            "Cannot refund a paid redemption without its loyalty row"
+                        )
+                else:
+                    conn.execute(
+                        "UPDATE loyalty_points SET points = points + ?, updated_at = ? WHERE user_key = ?",
+                        (cost, time.time(), loyalty["user_key"]),
+                    )
             cur = conn.execute(
                 """
                 UPDATE reward_redemptions SET status = ?
@@ -857,7 +868,9 @@ class StreamDatabase:
                 cost = max(0, int(row["cost"] or 0))
                 loyalty = self._find_loyalty_row(conn, str(row["user_key"]))
                 if cost and loyalty is None:
-                    raise ValueError("Cannot clear a paid redemption without its loyalty row")
+                    raise LoyaltyAccountMissingError(
+                        "Cannot clear a paid redemption without its loyalty row"
+                    )
                 if loyalty is not None:
                     conn.execute(
                         "UPDATE loyalty_points SET points = points + ?, updated_at = ? WHERE user_key = ?",

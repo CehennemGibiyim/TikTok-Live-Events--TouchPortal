@@ -7,8 +7,10 @@ Desktop running) or alongside TouchPortal.
 
 import asyncio
 import csv
+import hmac
 import io
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -23,12 +25,13 @@ from argparse import ArgumentParser
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
 import main as plugin_main
 from TPPEntry import PLUGIN_ID
 from scripts.generate_web_data import build_catalog
+from storage import LoyaltyAccountMissingError
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -49,6 +52,71 @@ def _resolve_docs_dir() -> str:
 
 DOCS_DIR = _resolve_docs_dir()
 MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
+AUTH_MAX_FAILURES = 5
+AUTH_WINDOW_SECONDS = 15 * 60
+
+
+def _tokens_equal(provided: str, expected: str) -> bool:
+    """Compare UTF-8 tokens without data-dependent string comparison."""
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+class AuthRateLimiter:
+    """Thread-safe sliding-window budget for explicit auth failures."""
+
+    def __init__(
+        self,
+        max_failures: int = AUTH_MAX_FAILURES,
+        window_seconds: float = AUTH_WINDOW_SECONDS,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        if int(max_failures) < 1 or float(window_seconds) <= 0:
+            raise ValueError("Auth rate-limit values must be positive")
+        self.max_failures = int(max_failures)
+        self.window_seconds = float(window_seconds)
+        self._clock = clock or time.monotonic
+        self._failures: Dict[str, deque] = {}
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, key: str, now: float) -> Optional[deque]:
+        failures = self._failures.get(key)
+        if failures is None:
+            return None
+        cutoff = now - self.window_seconds
+        while failures and failures[0] <= cutoff:
+            failures.popleft()
+        if not failures:
+            self._failures.pop(key, None)
+            return None
+        return failures
+
+    def retry_after(self, key: str) -> float:
+        """Return seconds until this client can try again, or zero."""
+        with self._lock:
+            now = self._clock()
+            failures = self._prune_locked(key, now)
+            if failures is None or len(failures) < self.max_failures:
+                return 0.0
+            return max(0.0, self.window_seconds - (now - failures[0]))
+
+    def record_failure(self, key: str) -> float:
+        """Record an explicit bad credential and return any new lockout delay."""
+        with self._lock:
+            now = self._clock()
+            failures = self._prune_locked(key, now)
+            if failures is None:
+                failures = deque()
+                self._failures[key] = failures
+            if len(failures) >= self.max_failures:
+                return max(0.0, self.window_seconds - (now - failures[0]))
+            failures.append(now)
+            if len(failures) < self.max_failures:
+                return 0.0
+            return max(0.0, self.window_seconds - (now - failures[0]))
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
 
 
 class RequestBodyError(Exception):
@@ -476,6 +544,10 @@ def _load_catalog_safe(docs_dir: str) -> Dict[str, Any]:
 def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: str = ""):
     catalog_cache = _load_catalog_safe(docs_dir)
     expected_token = (auth_token or os.environ.get("TIKTOK_DASHBOARD_TOKEN", "")).strip()
+    auth_limiter = AuthRateLimiter(
+        max_failures=AUTH_MAX_FAILURES,
+        window_seconds=AUTH_WINDOW_SECONDS,
+    )
 
     class DashboardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -498,23 +570,69 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Token, Authorization")
 
-        def _is_authorized(self) -> bool:
-            if not expected_token:
-                return True
+        def _provided_token(self) -> str:
             hdr = (self.headers.get("X-API-Token") or "").strip()
             if not hdr:
                 auth_hdr = (self.headers.get("Authorization") or "").strip()
                 if auth_hdr.lower().startswith("bearer "):
                     hdr = auth_hdr[7:].strip()
-            return hdr == expected_token
+            return hdr
 
-        def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+        def _send_auth_error(self, message: str, retry_after: float = 0.0) -> None:
+            if retry_after <= 0:
+                self._send_json({"ok": False, "error": message}, HTTPStatus.UNAUTHORIZED)
+                return
+            retry_seconds = max(1, math.ceil(retry_after))
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": "Too many failed authentication attempts; try again later",
+                    "retryAfter": retry_seconds,
+                },
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"Retry-After": str(retry_seconds)},
+            )
+
+        def _authorize(
+            self,
+            provided: Optional[str] = None,
+            unauthorized_message: str = "Unauthorized (missing or invalid X-API-Token)",
+        ) -> bool:
+            if not expected_token:
+                return True
+            # Do not trust spoofable forwarding headers. Deployments behind a
+            # trusted proxy should enforce their own per-client limits there.
+            client_key = str(self.client_address[0])
+            retry_after = auth_limiter.retry_after(client_key)
+            if retry_after > 0:
+                self._send_auth_error("Too many failed authentication attempts", retry_after)
+                return False
+
+            token = self._provided_token() if provided is None else str(provided).strip()
+            if token and _tokens_equal(token, expected_token):
+                auth_limiter.reset(client_key)
+                return True
+
+            # Missing credentials receive 401 but do not consume the budget;
+            # this avoids locking out a user merely refreshing the login page.
+            retry_after = auth_limiter.record_failure(client_key) if token else 0.0
+            self._send_auth_error(unauthorized_message, retry_after)
+            return False
+
+        def _send_json(
+            self,
+            data: Any,
+            status: int = HTTPStatus.OK,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self._send_cors_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -567,8 +685,7 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                 "/api/sessions.csv",
                 "/api/backup.json",
                 "/api/events",
-            } and not self._is_authorized():
-                self._send_json({"ok": False, "error": "Unauthorized (missing or invalid X-API-Token)"}, HTTPStatus.UNAUTHORIZED)
+            } and not self._authorize():
                 return
             if path == "/api/catalog":
                 self._send_json(catalog_cache)
@@ -629,9 +746,7 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                 self.wfile.write(body)
                 return
             if path == "/api/backup.json":
-                if not self._is_authorized():
-                    self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
-                    return
+                # Authorization was checked with the other protected GET routes.
                 backup = store.client.export_config_backup() if hasattr(store.client, "export_config_backup") else {}
                 body = json.dumps(backup, indent=2, ensure_ascii=False).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -671,15 +786,15 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
             body = self._read_json_body()
 
             if path == "/api/auth":
-                provided = str(body.get("token") or self.headers.get("X-API-Token") or "").strip()
-                if not expected_token or provided == expected_token:
+                raw_token = body.get("token")
+                if raw_token is None or raw_token == "":
+                    raw_token = self.headers.get("X-API-Token")
+                provided = "" if raw_token is None else str(raw_token).strip()
+                if self._authorize(provided, "Invalid API token"):
                     self._send_json({"ok": True, "authRequired": bool(expected_token)})
-                else:
-                    self._send_json({"ok": False, "error": "Invalid API token"}, HTTPStatus.UNAUTHORIZED)
                 return
 
-            if not self._is_authorized():
-                self._send_json({"ok": False, "error": "Unauthorized (missing or invalid X-API-Token)"}, HTTPStatus.UNAUTHORIZED)
+            if not self._authorize():
                 return
 
             if path == "/api/connect":
@@ -998,13 +1113,26 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
                 elif action == "resolve":
                     red_id = str(body.get("id") or "").strip()
                     status = str(body.get("status") or "done").strip()
-                    if not red_id or not store.client.resolve_redemption(red_id, status):
-                        self._send_json({"ok": False, "error": "redemption not found"}, HTTPStatus.BAD_REQUEST)
+                    if not red_id:
+                        self._send_json({"ok": False, "error": "id required"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        resolved = store.client.resolve_redemption(red_id, status)
+                    except LoyaltyAccountMissingError as exc:
+                        # Preserve the pending request; restoring the loyalty
+                        # account is required before its refund can be applied.
+                        self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+                        return
+                    if not resolved:
+                        self._send_json({
+                            "ok": False,
+                            "error": "redemption not found or status transition not allowed",
+                        }, HTTPStatus.BAD_REQUEST)
                         return
                 elif action == "clear_redemptions":
                     try:
-                        store.client.db.clear_redemptions()
-                    except ValueError as exc:
+                        store.client.clear_redemptions()
+                    except LoyaltyAccountMissingError as exc:
                         # A paid pending row without its loyalty account cannot be
                         # refunded safely. Preserve the queue and report a state conflict.
                         self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)

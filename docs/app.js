@@ -2,6 +2,7 @@
   const STORAGE_KEY = "tiktoklive_backend_url";
   const TOKEN_KEY = "tiktoklive_api_token";
   let isLiveBackend = false;
+  let authRequired = false;
   let apiBase = ".";
   let catalogData = null;
   let eventSource = null;
@@ -9,14 +10,40 @@
   let apiToken = localStorage.getItem(TOKEN_KEY) || "";
 
   const origFetch = window.fetch.bind(window);
-  window.fetch = (input, init = {}) => {
+  window.fetch = async (input, init = {}) => {
     const urlStr = typeof input === "string" ? input : input?.url || "";
-    if (apiToken && urlStr.includes("/api/")) {
+    const requestToken = apiToken;
+    let requestInit = init;
+    if (requestToken && urlStr.includes("/api/")) {
       const headers = new Headers(init.headers || {});
-      if (!headers.has("X-API-Token")) headers.set("X-API-Token", apiToken);
-      return origFetch(input, { ...init, headers });
+      if (!headers.has("X-API-Token")) headers.set("X-API-Token", requestToken);
+      requestInit = { ...init, headers };
     }
-    return origFetch(input, init);
+    const response = await origFetch(input, requestInit);
+    if (!urlStr.includes("/api/")) return response;
+
+    if (response.status === 429) {
+      const retry = Number(response.headers.get("Retry-After") || 0);
+      const wait = Number.isFinite(retry) && retry > 0 ? ` ${retry} saniye sonra tekrar deneyin.` : "";
+      showToast(`Çok fazla hatalı deneme.${wait}`);
+    } else if (
+      response.status === 401 &&
+      requestToken &&
+      apiToken === requestToken &&
+      !urlStr.includes("/api/auth")
+    ) {
+      // A late response for an old request must not erase a newly verified
+      // token. Stop authenticated SSE reconnects before asking for a new login.
+      apiToken = "";
+      localStorage.removeItem(TOKEN_KEY);
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      document.getElementById("authBanner")?.classList.remove("hidden");
+      showToast("API Token geçersiz. Lütfen tekrar giriş yapın.");
+    }
+    return response;
   };
 
   const localDemoState = {
@@ -1509,6 +1536,13 @@
 
   function startSSE() {
     if (!isLiveBackend) return;
+    if (authRequired && !apiToken) {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      return;
+    }
     if (eventSource) eventSource.close();
     const onPayload = (payload) => {
       if (payload.type === "snapshot") {
@@ -1538,6 +1572,7 @@
         if (data.ok) {
           apiBase = clean;
           isLiveBackend = true;
+          authRequired = Boolean(data.authRequired);
           if (els.authBanner) {
             els.authBanner.classList.toggle("hidden", !data.authRequired);
           }
@@ -2784,8 +2819,8 @@
     e.preventDefault();
     const tok = (els.apiTokenInput?.value || "").trim();
     if (!tok) return;
-    apiToken = tok;
-    localStorage.setItem(TOKEN_KEY, tok);
+    const submitButton = els.authForm?.querySelector("button");
+    if (submitButton) submitButton.disabled = true;
     try {
       const resp = await fetch(apiUrl("/api/auth"), {
         method: "POST",
@@ -2793,15 +2828,32 @@
         body: JSON.stringify({ token: tok }),
       });
       if (resp.ok) {
+        // Never persist an unverified credential: the fetch wrapper would
+        // otherwise replay it in background requests and consume the limit.
+        apiToken = tok;
+        localStorage.setItem(TOKEN_KEY, tok);
         els.authBanner?.classList.add("hidden");
         startSSE();
         scheduleStatusRefresh();
         showToast("API Token doğrulandı!");
       } else {
-        showToast("Geçersiz API Token!");
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 401 && apiToken === tok) {
+          apiToken = "";
+          localStorage.removeItem(TOKEN_KEY);
+        }
+        if (resp.status === 429) {
+          const retry = Number(resp.headers.get("Retry-After") || data.retryAfter || 0);
+          const wait = Number.isFinite(retry) && retry > 0 ? ` ${retry} saniye sonra tekrar deneyin.` : "";
+          showToast(`Çok fazla hatalı deneme.${wait}`);
+        } else {
+          showToast(resp.status === 401 ? "Geçersiz API Token!" : (data.error || "Token doğrulanamadı."));
+        }
       }
     } catch {
       showToast("Token doğrulanamadı.");
+    } finally {
+      if (submitButton) submitButton.disabled = false;
     }
   });
 

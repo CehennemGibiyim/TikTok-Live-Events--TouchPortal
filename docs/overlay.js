@@ -1,4 +1,16 @@
 (() => {
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input, init = {}) => {
+    const urlStr = typeof input === "string" ? input : input?.url || "";
+    const token = localStorage.getItem("tiktoklive_api_token") || "";
+    if (token && urlStr.includes("/api/")) {
+      const headers = new Headers(init.headers || {});
+      if (!headers.has("X-API-Token")) headers.set("X-API-Token", token);
+      return originalFetch(input, { ...init, headers });
+    }
+    return originalFetch(input, init);
+  };
+
   const params = new URLSearchParams(window.location.search);
   const hideSet = new Set((params.get("hide") || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
   const customBackend = (params.get("backend") || localStorage.getItem("tiktoklive_backend_url") || "").replace(/\/+$/, "");
@@ -10,6 +22,8 @@
   const rawTtsRate = Number.parseFloat(params.get("ttsrate") || "1.0");
   const ttsRate = Number.isFinite(rawTtsRate) ? Math.min(1.6, Math.max(0.6, rawTtsRate)) : 1.0;
   const overlayLang = (params.get("lang") || "tr").toLowerCase() === "en" ? "en-US" : "tr-TR";
+  const isEn = overlayLang.startsWith("en");
+  const tr = (turkish, english) => (isEn ? english : turkish);
   const rawScale = Number.parseFloat(params.get("scale") || "1");
   const scale = Number.isFinite(rawScale) ? Math.min(2.0, Math.max(0.5, rawScale)) : 1;
   const theme = (params.get("theme") || "dark").toLowerCase();
@@ -75,8 +89,25 @@
   if (hideSet.has("chat")) chatOverlay.classList.add("hidden");
   if (multiGoalEnabled && multiGoalExtra) multiGoalExtra.classList.remove("hidden");
 
+  function applyOverlayLanguage() {
+    document.documentElement.lang = isEn ? "en" : "tr";
+    const goalLabels = goalBarBox?.querySelectorAll(":scope > .goal-row-head > span");
+    if (goalLabels?.[0]) goalLabels[0].textContent = tr("💎 Hedef", "💎 Goal");
+    const multiLabels = multiGoalExtra?.querySelectorAll(".goal-row-head > span");
+    if (multiLabels?.[0]) multiLabels[0].textContent = tr("👤 Takipçi", "👤 Followers");
+    if (multiLabels?.[1]) multiLabels[1].textContent = tr("❤️ Beğeni", "❤️ Likes");
+    if (wheelResultBadge && wheelModal?.classList.contains("hidden")) {
+      wheelResultBadge.textContent = tr("Çark dönüyor...", "Spinning...");
+    }
+  }
+  applyOverlayLanguage();
+
   let apiBase = customBackend || ".";
-  let lastSeenEventKey = "";
+  let backendInstanceId = "";
+  let snapshotInitialized = false;
+  let eventsInitialized = false;
+  const seenEventKeys = new Set();
+  let initRetryTimer = null;
   let lastGiftAlertSeq = 0;
   let lastCustomAlertSeq = 0;
   let lastFxSeq = 0;
@@ -88,6 +119,7 @@
   let wheelHideTimer = null;
   let customAlertTimer = null;
   let refreshTimer = null;
+  let eventSource = null;
   let audioCtx = null;
 
   // Lightweight particle confetti / emoji burst
@@ -159,8 +191,14 @@
 
   function showCustomBanner(kind, title, text) {
     if (hideSet.has("customalert") || !customAlert || !text) return;
-    customAlertTitle.textContent = title || "Duyuru";
-    customAlertBadge.textContent = kind === "command" ? "BOT" : "TIMER";
+    customAlertTitle.textContent = title || tr("Duyuru", "Announcement");
+    const badges = {
+      command: "BOT",
+      welcome: tr("HOŞ GELDİN", "WELCOME"),
+      reward: tr("ÖDÜL", "REWARD"),
+      timer: tr("DUYURU", "TIMER"),
+    };
+    customAlertBadge.textContent = badges[kind] || tr("DUYURU", "ALERT");
     customAlertText.textContent = text;
     customAlert.classList.remove("hidden");
     clearTimeout(customAlertTimer);
@@ -168,16 +206,30 @@
   }
 
   function escapeHtml(text) {
-    const div = document.createElement("div");
-    div.textContent = text == null ? "" : String(text);
-    return div.innerHTML;
+    const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+    return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => entities[ch]);
+  }
+
+  function safeAudioUrl(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    try {
+      const url = new URL(raw, window.location.href);
+      if (url.protocol === "data:") {
+        return /^data:audio\/[a-z0-9.+-]+(?:[;,]|$)/i.test(raw) ? url.href : "";
+      }
+      return ["http:", "https:", "blob:"].includes(url.protocol) ? url.href : "";
+    } catch {
+      return "";
+    }
   }
 
   function playPresetOrAudio(preset, customAudio) {
     if (!soundEnabled || masterVolume <= 0) return;
-    if (customAudio) {
+    const audioUrl = safeAudioUrl(customAudio);
+    if (audioUrl) {
       try {
-        const a = new Audio(customAudio);
+        const a = new Audio(audioUrl);
         a.volume = masterVolume;
         a.play().catch(() => {});
         return;
@@ -261,12 +313,25 @@
       alertPopup.classList.add("hidden");
       alertBusy = false;
       drainAlertQueue();
-    }, item.isVip ? 5800 : 3800);
+    }, item.isVip ? 5800 : item.priority === 0 ? 1800 : 3800);
   }
 
   function showAlert(kind, text, isVip = false) {
     if (hideSet.has("alerts") || !text) return;
-    alertQueue.push({ kind, text, isVip });
+    const normalizedKind = String(kind || "ALERT").toUpperCase();
+    const priority = isVip ? 2 : ["GIFT", "FOLLOW", "SUBSCRIBE", "WINNER"].includes(normalizedKind) ? 1 : 0;
+    // Joins/likes can arrive in bursts.  Never let that low-priority flood
+    // postpone a big gift or winner alert for minutes.
+    if (priority === 0 && alertQueue.length >= 8) return;
+    if (alertQueue.length >= 20) {
+      const lowerPriority = alertQueue.findIndex((item) => item.priority < priority);
+      if (lowerPriority >= 0) alertQueue.splice(lowerPriority, 1);
+      else if (priority === 0) return;
+      else alertQueue.pop();
+    }
+    alertQueue.push({ kind, text, isVip, priority });
+    // Modern browsers/OBS use a stable sort, preserving FIFO within a priority.
+    alertQueue.sort((a, b) => b.priority - a.priority);
     drainAlertQueue();
   }
 
@@ -321,7 +386,7 @@
     if (hideSet.has("wheel") || !wheelModal || !wheel || !wheel.items || wheel.items.length < 2) return;
     clearTimeout(wheelHideTimer);
     wheelModal.classList.remove("hidden");
-    wheelResultBadge.textContent = overlayLang.startsWith("en") ? "Spinning..." : "Çark dönüyor...";
+    wheelResultBadge.textContent = tr("Çark dönüyor...", "Spinning...");
 
     const count = wheel.items.length;
     const slice = (Math.PI * 2) / count;
@@ -348,7 +413,57 @@
     requestAnimationFrame(anim);
   }
 
+  function overlayEventKey(ev) {
+    return ev.id != null
+      ? `${backendInstanceId}:${String(ev.id)}`
+      : `${backendInstanceId}:${ev.time}|${ev.kind}|${ev.user}|${ev.summary}`;
+  }
+
+  function handleOverlayEvent(ev) {
+    const kind = ev.kind || "";
+    const user = ev.user || "";
+    const summary = String(ev.summary || "");
+    // These have a dedicated banner/wheel/gift-seq path; don't show them twice.
+    const dedicated = ["customCommandTriggered", "timerAnnouncement", "welcomeTriggered", "rewardRedeemed", "wheelSpun", "giftAlert"];
+    if (kind === "bigGift" || kind === "giveawayWinner") {
+      const tag = kind === "bigGift" ? "BIG GIFT" : "WINNER";
+      showAlert(tag, `${user} ${summary}`.trim(), true);
+      launchConfetti(kind === "giveawayWinner" ? "winner" : "gift");
+    } else if (!dedicated.includes(kind) && kind !== "newComment" && kind !== "pollUpdate") {
+      showAlert(kind.replace(/^new/, ""), `${user} ${summary}`.trim(), false);
+    }
+    if (kind === "chatCommand" && summary.toLowerCase().startsWith("!tts ")) {
+      speak(`${user} ${tr("diyor ki:", "says:")} ${summary.slice(5)}`);
+    } else if (kind === "newComment" || kind === "newQuestion") {
+      speak(`${user}: ${summary}`);
+    }
+  }
+
   function renderSnapshot(snap) {
+    const nextInstanceId = String(snap.instanceId || "");
+    const backendRestarted = Boolean(backendInstanceId && nextInstanceId && backendInstanceId !== nextInstanceId);
+    if (backendRestarted) {
+      // Event and alert sequence numbers restart at zero with the Python process.
+      // Drop the old source's dedup state and queued work before accepting its replacement.
+      seenEventKeys.clear();
+      eventsInitialized = false;
+      lastGiftAlertSeq = 0;
+      lastCustomAlertSeq = 0;
+      lastFxSeq = 0;
+      lastWheelSeq = 0;
+      goalCompletedShown = false;
+      clearTimeout(alertTimer);
+      clearTimeout(customAlertTimer);
+      clearTimeout(wheelHideTimer);
+      alertQueue.length = 0;
+      alertBusy = false;
+      alertPopup.classList.add("hidden");
+      customAlert.classList.add("hidden");
+      wheelModal.classList.add("hidden");
+    }
+    const initialSnapshot = !snapshotInitialized || backendRestarted;
+    snapshotInitialized = true;
+    if (nextInstanceId) backendInstanceId = nextInstanceId;
     document.getElementById("ovViewers").textContent = snap.metrics?.viewers ?? "0";
     document.getElementById("ovLikes").textContent = snap.metrics?.likes ?? "0";
     document.getElementById("ovDiamonds").textContent = snap.metrics?.totalDiamonds ?? "0";
@@ -362,7 +477,7 @@
       ovGoalFill.style.width = `${pct}%`;
       if (pct >= 100 && !goalCompletedShown) {
         goalCompletedShown = true;
-        launchConfetti("goal");
+        if (!initialSnapshot || params.get("demo") === "1") launchConfetti("goal");
       } else if (pct < 100) {
         goalCompletedShown = false;
       }
@@ -379,8 +494,8 @@
     if (!hideSet.has("poll")) {
       if (snap.poll && snap.poll.active) {
         pollCard.classList.remove("hidden");
-        document.getElementById("ovPollQuestion").textContent = snap.poll.question || "Anket";
-        document.getElementById("ovPollTotal").textContent = `${snap.poll.totalVotes || 0} oy`;
+        document.getElementById("ovPollQuestion").textContent = snap.poll.question || tr("Anket", "Poll");
+        document.getElementById("ovPollTotal").textContent = `${snap.poll.totalVotes || 0} ${tr("oy", "votes")}`;
         document.getElementById("ovPollOpt1").textContent = `!1 ${snap.poll.option1 || "1"}`;
         document.getElementById("ovPollPct1").textContent = `${snap.poll.option1Pct || 0}%`;
         document.getElementById("ovPollFill1").style.width = `${snap.poll.option1Pct || 0}%`;
@@ -395,36 +510,50 @@
     if (!hideSet.has("pinned")) {
       if (snap.pinned && snap.pinned.active) {
         pinnedCard.classList.remove("hidden");
-        ovPinnedUser.textContent = snap.pinned.user || "İzleyici";
+        ovPinnedUser.textContent = snap.pinned.user || tr("İzleyici", "Viewer");
         ovPinnedText.textContent = snap.pinned.text || "";
       } else {
         pinnedCard.classList.add("hidden");
       }
     }
 
-    if (snap.giftAlert && snap.giftAlert.seq && snap.giftAlert.seq !== lastGiftAlertSeq) {
+    if (snap.giftAlert && snap.giftAlert.seq) {
+      const isNew = snap.giftAlert.seq !== lastGiftAlertSeq;
       lastGiftAlertSeq = snap.giftAlert.seq;
-      playPresetOrAudio(snap.giftAlert.sound || "fanfare", snap.giftAlert.customAudio || "");
-      launchConfetti("gift");
-      if (snap.giftAlert.customText) {
-        showAlert("GIFT RULE", snap.giftAlert.customText, true);
-        speak(snap.giftAlert.customText);
+      // The first status response describes current state, not a new event.
+      // Do not replay old sounds/banners whenever OBS reloads the page.
+      if (isNew && (!initialSnapshot || params.get("demo") === "1")) {
+        playPresetOrAudio(snap.giftAlert.sound || "fanfare", snap.giftAlert.customAudio || "");
+        launchConfetti("gift");
+        if (snap.giftAlert.customText) {
+          showAlert("GIFT RULE", snap.giftAlert.customText, true);
+          speak(snap.giftAlert.customText);
+        }
       }
     }
 
-    if (snap.customAlert && snap.customAlert.seq && snap.customAlert.seq !== lastCustomAlertSeq) {
+    if (snap.customAlert && snap.customAlert.seq) {
+      const isNew = snap.customAlert.seq !== lastCustomAlertSeq;
       lastCustomAlertSeq = snap.customAlert.seq;
-      showCustomBanner(snap.customAlert.kind, snap.customAlert.title, snap.customAlert.text);
+      if (isNew && (!initialSnapshot || params.get("demo") === "1")) {
+        showCustomBanner(snap.customAlert.kind, snap.customAlert.title, snap.customAlert.text);
+      }
     }
 
-    if (snap.fxTrigger && snap.fxTrigger.seq && snap.fxTrigger.seq !== lastFxSeq) {
+    if (snap.fxTrigger && snap.fxTrigger.seq) {
+      const isNew = snap.fxTrigger.seq !== lastFxSeq;
       lastFxSeq = snap.fxTrigger.seq;
-      launchConfetti(snap.fxTrigger.kind || "confetti");
+      if (isNew && (!initialSnapshot || params.get("demo") === "1")) {
+        launchConfetti(snap.fxTrigger.kind || "confetti");
+      }
     }
 
-    if (snap.wheel && snap.wheel.seq && snap.wheel.seq !== lastWheelSeq) {
+    if (snap.wheel && snap.wheel.seq) {
+      const isNew = snap.wheel.seq !== lastWheelSeq;
       lastWheelSeq = snap.wheel.seq;
-      spinOverlayWheel(snap.wheel);
+      if (isNew && (!initialSnapshot || params.get("demo") === "1")) {
+        spinOverlayWheel(snap.wheel);
+      }
     }
 
     const chips = [];
@@ -462,23 +591,31 @@
         .join("");
     }
 
-    const latestEv = (snap.events || [])[0];
-    if (latestEv) {
-      const key = `${latestEv.time}|${latestEv.kind}|${latestEv.user}|${latestEv.summary}`;
-      if (key !== lastSeenEventKey) {
-        lastSeenEventKey = key;
-        if (latestEv.kind === "bigGift" || latestEv.kind === "giveawayWinner") {
-          const tag = latestEv.kind === "bigGift" ? "BIG GIFT" : "WINNER";
-          showAlert(tag, `${latestEv.user} ${latestEv.summary}`.trim(), true);
-          launchConfetti(latestEv.kind === "giveawayWinner" ? "winner" : "gift");
-        } else if (latestEv.kind !== "newComment" && latestEv.kind !== "pollUpdate" && latestEv.kind !== "customCommandTriggered" && latestEv.kind !== "timerAnnouncement") {
-          showAlert(latestEv.kind.replace(/^new/, ""), `${latestEv.user} ${latestEv.summary}`.trim(), false);
-        }
-        if (latestEv.kind === "chatCommand" && latestEv.summary.toLowerCase().startsWith("!tts ")) {
-          speak(`${latestEv.user} diyor ki: ${latestEv.summary.slice(5)}`);
-        } else if (latestEv.kind === "newComment" || latestEv.kind === "newQuestion") {
-          speak(`${latestEv.user}: ${latestEv.summary}`);
-        }
+    const events = Array.isArray(snap.events) ? snap.events : [];
+    if (!eventsInitialized) {
+      // Initial history is state, not a backlog to play.  The explicit local
+      // demo mode is the exception because its sample event is the demo.
+      if (params.get("demo") === "1" && !backendRestarted) {
+        events.slice().reverse().forEach((ev) => {
+          seenEventKeys.add(overlayEventKey(ev));
+          handleOverlayEvent(ev);
+        });
+      } else {
+        events.forEach((ev) => seenEventKeys.add(overlayEventKey(ev)));
+      }
+      eventsInitialized = true;
+    } else {
+      // The API returns newest first.  Play every unseen event in chronological
+      // order instead of dropping all but events[0] during a burst.
+      events.filter((ev) => !seenEventKeys.has(overlayEventKey(ev)))
+        .reverse()
+        .forEach((ev) => {
+          seenEventKeys.add(overlayEventKey(ev));
+          handleOverlayEvent(ev);
+        });
+      // Bound memory on a long-running OBS source without replaying old IDs.
+      while (seenEventKeys.size > 500) {
+        seenEventKeys.delete(seenEventKeys.values().next().value);
       }
     }
   }
@@ -494,6 +631,14 @@
         // Ignore transient network errors
       }
     }, 100);
+  }
+
+  function scheduleInitRetry() {
+    if (initRetryTimer) return;
+    initRetryTimer = setTimeout(() => {
+      initRetryTimer = null;
+      init();
+    }, 3000);
   }
 
   async function init() {
@@ -516,33 +661,48 @@
         renderSnapshot({
           metrics: { viewers: "128", likes: "3450", totalDiamonds: "450", streamUptimeFormatted: "01:23:45", peakViewers: "210" },
           goals: { diamonds: { current: 450, target: 1000, progress: 45 } },
-          poll: { active: true, question: "Sıradaki oyun?", option1: "Valorant", option1Pct: 65, option2: "CS2", option2Pct: 35, totalVotes: 20 },
+          poll: { active: true, question: tr("Sıradaki oyun?", "Next game?"), option1: "Valorant", option1Pct: 65, option2: "CS2", option2Pct: 35, totalVotes: 20 },
           leaderboard: { topGifters: [{ name: "ZeynepTR", diamonds: 450 }] },
           topViewers: [{ rank: 1, name: "ZeynepTR", coinsGiven: "1450" }],
-          messages: [{ username: "AyseLive", message: "OBS Overlay aktif!" }],
-          events: [{ time: "00:00:00", kind: "bigGift", user: "ZeynepTR", summary: "1x Lion (450 💎)" }],
+          messages: [{ username: "AyseLive", message: tr("OBS Overlay aktif!", "OBS Overlay is active!") }],
+          events: [{ id: "demo-1", time: "00:00:00", kind: "bigGift", user: "ZeynepTR", summary: "1x Lion (450 💎)" }],
         });
+      } else {
+        // OBS can open before the plugin.  Keep retrying instead of leaving a
+        // permanently blank browser source until it is manually reloaded.
+        scheduleInitRetry();
       }
       return;
     }
 
-    const st = await fetch(`${apiBase}/api/status`, { cache: "no-store" });
-    if (st.ok) renderSnapshot(await st.json());
+    if (initRetryTimer) {
+      clearTimeout(initRetryTimer);
+      initRetryTimer = null;
+    }
+    try {
+      const st = await fetch(`${apiBase}/api/status`, { cache: "no-store" });
+      if (st.ok) renderSnapshot(await st.json());
+    } catch {
+      scheduleInitRetry();
+      return;
+    }
 
-    if (typeof EventSource !== "undefined") {
-      const es = new EventSource(`${apiBase}/api/events`);
-      es.onmessage = (ev) => {
-        try {
-          const payload = JSON.parse(ev.data);
-          if (payload.type === "snapshot") {
-            renderSnapshot(payload.snapshot);
-          } else if (payload.type === "state" || payload.type === "event") {
-            scheduleRefresh();
-          }
-        } catch {
-          // ignore
-        }
+    if (eventSource) eventSource.close();
+    const onPayload = (payload) => {
+      if (payload.type === "snapshot") {
+        renderSnapshot(payload.snapshot);
+      } else if (payload.type === "state" || payload.type === "event") {
+        scheduleRefresh();
+      }
+    };
+    const token = localStorage.getItem("tiktoklive_api_token") || "";
+    if (!token && typeof EventSource !== "undefined") {
+      eventSource = new EventSource(`${apiBase}/api/events`);
+      eventSource.onmessage = (ev) => {
+        try { onPayload(JSON.parse(ev.data)); } catch { /* Ignore malformed SSE frame. */ }
       };
+    } else if (typeof window.createLiveEventStream === "function") {
+      eventSource = window.createLiveEventStream(`${apiBase}/api/events`, onPayload, scheduleRefresh);
     }
   }
 

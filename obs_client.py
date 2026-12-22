@@ -27,7 +27,11 @@ def compute_obs_auth(password: str, salt: str, challenge: str) -> str:
 class OBSWebSocketClient:
     """Thread-safe OBS WebSocket v5 client with background event loop."""
 
-    def __init__(self, on_status_change: Optional[Callable[[bool], None]] = None) -> None:
+    def __init__(
+        self,
+        on_status_change: Optional[Callable[[bool], None]] = None,
+        on_rules_change: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
         self.url: str = "ws://127.0.0.1:4455"
         self.password: str = ""
         self.connected: bool = False
@@ -43,12 +47,14 @@ class OBSWebSocketClient:
             "battleScene": "",
         }
         self._on_status_change = on_status_change
+        self._on_rules_change = on_rules_change
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws = None
         self._stop_event = threading.Event()
         self._pending: Dict[str, asyncio.Future] = {}
+        self.reconnect_delay: float = 3.0
 
     def _notify_status(self) -> None:
         if callable(self._on_status_change):
@@ -67,7 +73,7 @@ class OBSWebSocketClient:
             "rules": dict(self.rules),
         }
 
-    def update_rules(self, new_rules: Dict[str, Any]) -> None:
+    def update_rules(self, new_rules: Dict[str, Any], persist: bool = True) -> None:
         with self._lock:
             for k in (
                 "allowSceneCommand",
@@ -87,6 +93,12 @@ class OBSWebSocketClient:
                             pass
                     else:
                         self.rules[k] = str(new_rules[k] or "").strip()
+        if persist and callable(self._on_rules_change):
+            try:
+                self._on_rules_change(dict(self.rules))
+            except Exception:
+                # Persistence is best-effort and must not break OBS control.
+                pass
 
     def connect(self, url: Optional[str] = None, password: Optional[str] = None) -> None:
         with self._lock:
@@ -137,66 +149,79 @@ class OBSWebSocketClient:
                 pass
 
     async def _session(self) -> None:
-        try:
-            async with websockets.connect(self.url, open_timeout=5) as ws:
-                self._ws = ws
-                hello_raw = await asyncio.wait_for(ws.recv(), timeout=5)
-                hello = json.loads(hello_raw)
-                if hello.get("op") != 0:
-                    raise RuntimeError("Unexpected OBS WebSocket greeting")
+        while not self._stop_event.is_set():
+            was_connected = self.connected
+            try:
+                async with websockets.connect(self.url, open_timeout=5) as ws:
+                    self._ws = ws
+                    hello_raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                    hello = json.loads(hello_raw)
+                    if hello.get("op") != 0:
+                        raise RuntimeError("Unexpected OBS WebSocket greeting")
 
-                auth_data = hello.get("d", {}).get("authentication")
-                identify_d: Dict[str, Any] = {"rpcVersion": 1}
-                if auth_data:
-                    if not self.password:
-                        raise RuntimeError("OBS WebSocket requires a password")
-                    identify_d["authentication"] = compute_obs_auth(
-                        self.password,
-                        auth_data.get("salt", ""),
-                        auth_data.get("challenge", ""),
-                    )
+                    auth_data = hello.get("d", {}).get("authentication")
+                    identify_d: Dict[str, Any] = {"rpcVersion": 1}
+                    if auth_data:
+                        if not self.password:
+                            raise RuntimeError("OBS WebSocket requires a password")
+                        identify_d["authentication"] = compute_obs_auth(
+                            self.password,
+                            auth_data.get("salt", ""),
+                            auth_data.get("challenge", ""),
+                        )
 
-                await ws.send(json.dumps({"op": 1, "d": identify_d}))
-                identified_raw = await asyncio.wait_for(ws.recv(), timeout=5)
-                identified = json.loads(identified_raw)
-                if identified.get("op") != 2:
-                    raise RuntimeError("OBS WebSocket authentication failed")
+                    await ws.send(json.dumps({"op": 1, "d": identify_d}))
+                    identified_raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                    identified = json.loads(identified_raw)
+                    if identified.get("op") != 2:
+                        raise RuntimeError("OBS WebSocket authentication failed")
 
-                self.connected = True
-                self.last_error = ""
-                asyncio.create_task(self._refresh_scenes())
-                self._notify_status()
+                    self.connected = True
+                    self.last_error = ""
+                    asyncio.create_task(self._refresh_scenes())
+                    self._notify_status()
 
-                while not self._stop_event.is_set():
-                    try:
-                        msg_raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                    except asyncio.TimeoutError:
-                        continue
-                    msg = json.loads(msg_raw)
-                    op = msg.get("op")
-                    if op == 7:
-                        req_id = msg.get("d", {}).get("requestId")
-                        fut = self._pending.pop(req_id, None)
-                        if fut and not fut.done():
-                            fut.set_result(msg.get("d", {}))
-                    elif op == 5:
-                        evt = msg.get("d", {})
-                        if evt.get("eventType") == "CurrentProgramSceneChanged":
-                            self.current_scene = evt.get("eventData", {}).get("sceneName", "") or self.current_scene
-                            self._notify_status()
-        except Exception as e:
+                    while not self._stop_event.is_set():
+                        try:
+                            msg_raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        msg = json.loads(msg_raw)
+                        op = msg.get("op")
+                        if op == 7:
+                            req_id = msg.get("d", {}).get("requestId")
+                            fut = self._pending.pop(req_id, None)
+                            if fut and not fut.done():
+                                fut.set_result(msg.get("d", {}))
+                        elif op == 5:
+                            evt = msg.get("d", {})
+                            if evt.get("eventType") == "CurrentProgramSceneChanged":
+                                self.current_scene = evt.get("eventData", {}).get("sceneName", "") or self.current_scene
+                                self._notify_status()
+            except Exception as e:
+                if not self._stop_event.is_set():
+                    self.last_error = str(e) or type(e).__name__
+            finally:
+                self.connected = False
+                self._ws = None
+                self.scenes = []
+                self.current_scene = ""
+                for fut in self._pending.values():
+                    if not fut.done():
+                        fut.cancel()
+                self._pending.clear()
+                if was_connected:
+                    self._notify_status()
             if not self._stop_event.is_set():
-                self.last_error = str(e) or type(e).__name__
-        finally:
-            self.connected = False
-            self._ws = None
-            self.scenes = []
-            self.current_scene = ""
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.cancel()
-            self._pending.clear()
-            self._notify_status()
+                # OBS restarts are normal.  Retry with the existing settings
+                # rather than requiring the user to save the plugin again.
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._stop_event.wait, self.reconnect_delay),
+                        timeout=self.reconnect_delay + 0.5,
+                    )
+                except asyncio.TimeoutError:
+                    pass
 
     async def _refresh_scenes(self) -> None:
         try:

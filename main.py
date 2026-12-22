@@ -2,16 +2,20 @@
 
 import asyncio
 import base64
+import contextvars
 import random
 import re
 import sys
 import threading
 import time
 import types
+import uuid
 import webbrowser
 from argparse import ArgumentParser
 from collections import deque
+from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 import TouchPortalAPI as TP
@@ -55,6 +59,12 @@ from TPPEntry import PLUGIN_ID, PLUGIN_NAME, TP_PLUGIN_INFO, __version__
 from obs_client import OBSWebSocketClient
 from storage import StreamDatabase
 from update_check import GITHUB_PLUGIN_NAME, GITHUB_USER_NAME, plugin_update_check
+
+# When this file is executed as a script, web_server.py must not import a
+# second copy of main.py.  A second copy has its own ``tk`` and observer list,
+# which made the embedded dashboard look alive but never receive events.
+if __name__ == "__main__":
+    sys.modules.setdefault("main", sys.modules[__name__])
 
 g_log = Logger(name=PLUGIN_ID)
 latest_update_tag: Optional[str] = None
@@ -118,6 +128,36 @@ def _safe_update_state(state_id: str, value) -> None:
     _emit_tp_state(state_id, "" if value is None else str(value))
 
 
+def _validate_discord_webhook_url(value: object) -> str:
+    """Return a Discord HTTPS webhook URL or reject it before any network I/O."""
+    url = str(value or "").strip()
+    if not url:
+        return ""
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid Discord webhook URL") from exc
+    discord_host = any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in ("discord.com", "discordapp.com")
+    )
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if (
+        parsed.scheme.lower() != "https"
+        or not discord_host
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or len(path_parts) < 4
+        or path_parts[:2] != ["api", "webhooks"]
+        or parsed.fragment
+    ):
+        raise ValueError("Webhook must be an HTTPS Discord /api/webhooks/ URL")
+    return url
+
+
 def _format_tiktok_error(exc: Exception) -> str:
     """Unwrap chained exceptions (e.g. FailedFetchRoomInfo -> ConnectError) for clear diagnostics."""
     parts: List[str] = []
@@ -161,8 +201,14 @@ class TikTok_Client:
         self._like_times: deque = deque()
         self.last_5_messages = deque(maxlen=5)
         self._avatar_cache: Dict[str, str] = {}
+        # Context-local demo flag: a demo request must not award real loyalty
+        # points or alter a live session, even if TikTok events arrive at the
+        # same time on another thread.
+        self._demo_context: contextvars.ContextVar = contextvars.ContextVar(
+            f"tiktok_demo_{id(self)}", default=False
+        )
 
-        # Persistent SQLite store (loyalty + gift rules)
+        # Persistent SQLite store (loyalty + gift rules + plugin settings)
         self.db = StreamDatabase(db_path=db_path)
 
         # Pinned message / Q&A overlay state
@@ -190,11 +236,17 @@ class TikTok_Client:
             "seq": 0,
         }
 
-        # Live Analytics & Session History
-        self.session_started_at: float = time.time()
+        # Live Analytics & Session History.  A session starts on the first
+        # successful connection and survives transient reconnects.
+        self.session_started_at: Optional[float] = None
+        self.current_session_id: Optional[str] = None
+        self._session_active: bool = False
+        self._stream_ended: bool = False
+        self.retry_attempt: int = 0
         self.peak_viewers: int = 0
         self.total_messages: int = 0
-        self.analytics_series: deque = deque(maxlen=30)
+        self.analytics_series: deque = deque(maxlen=72)
+        self._last_analytics_at: float = 0.0
         self._custom_cmd_cooldowns: Dict[str, float] = {}
         self._timer_last_run: Dict[str, float] = {}
         self._timer_stop = threading.Event()
@@ -248,7 +300,95 @@ class TikTok_Client:
         self.webhook_status: str = "Not Configured"
 
         # Direct OBS WebSocket v5 client
-        self.obs = OBSWebSocketClient(on_status_change=self._on_obs_status)
+        self.obs = OBSWebSocketClient(
+            on_status_change=self._on_obs_status,
+            on_rules_change=self._on_obs_rules_change,
+        )
+        self._load_persistent_settings()
+
+    @contextmanager
+    def demo_event_context(self):
+        """Mark handlers invoked by the demo/test buttons as non-persistent."""
+        token = self._demo_context.set(True)
+        try:
+            yield
+        finally:
+            self._demo_context.reset(token)
+
+    @property
+    def is_demo_event(self) -> bool:
+        return bool(self._demo_context.get())
+
+    def _save_setting(self, key: str, value: object) -> None:
+        try:
+            self.db.set_setting(key, value)
+        except Exception as exc:
+            # A settings write must not kill the TikTok event loop.
+            g_log.warning(f"Could not persist setting {key}: {exc}")
+
+    def _on_obs_rules_change(self, rules: Dict[str, object]) -> None:
+        self._save_setting("obsRules", dict(rules))
+
+    @staticmethod
+    def _safe_int(value: object, default: int, minimum: int = 0) -> int:
+        try:
+            return max(minimum, int(value))
+        except (TypeError, ValueError):
+            return default
+
+    def _load_persistent_settings(self) -> None:
+        """Restore settings written by earlier runs, tolerating old/corrupt DBs."""
+        goals = self.db.get_setting("goals", {})
+        if isinstance(goals, dict):
+            for key in self.goals:
+                if key in goals:
+                    self.goals[key] = self._safe_int(goals[key], self.goals[key], 1)
+
+        wheel = self.db.get_setting("wheelItems", [])
+        if isinstance(wheel, list):
+            cleaned = [str(x).strip() for x in wheel if str(x).strip()]
+            if len(cleaned) >= 2:
+                self.wheel_items = cleaned[:16]
+                self.last_wheel_spin["items"] = list(self.wheel_items)
+
+        moderation = self.db.get_setting("moderation", {})
+        if isinstance(moderation, dict):
+            words = moderation.get("blockedWords", [])
+            if isinstance(words, list):
+                self.blocked_words = [str(w).strip().lower() for w in words if str(w).strip()]
+            self.block_links = bool(moderation.get("blockLinks", False))
+
+        automation = self.db.get_setting("automation", {})
+        if isinstance(automation, dict):
+            self.slow_mode_sec = self._safe_int(automation.get("slowModeSec"), 0, 0)
+            self.welcome_enabled = bool(automation.get("welcomeEnabled", False))
+            template = str(automation.get("welcomeTemplate") or "").strip()
+            if template:
+                self.welcome_template = template
+            self.discord_webhook_url = str(automation.get("discordWebhookUrl") or "").strip()
+            self.discord_notify_live = bool(automation.get("discordNotifyLive", True))
+            self.discord_notify_big_gift = bool(automation.get("discordNotifyBigGift", True))
+            self.discord_notify_summary = bool(automation.get("discordNotifySummary", True))
+            self.webhook_status = "Ready" if self.discord_webhook_url else "Not Configured"
+
+        obs_rules = self.db.get_setting("obsRules", {})
+        if isinstance(obs_rules, dict) and obs_rules:
+            # Validate/normalize on startup without writing the same settings
+            # straight back to SQLite (which needlessly touches the user's DB).
+            self.obs.update_rules(obs_rules, persist=False)
+
+    def _persist_automation(self) -> None:
+        self._save_setting("automation", {
+            "slowModeSec": self.slow_mode_sec,
+            "welcomeEnabled": self.welcome_enabled,
+            "welcomeTemplate": self.welcome_template,
+            # This is local-only; export_config_backup deliberately omits the
+            # secret webhook URL from files which may be shared.
+            "discordWebhookUrl": self.discord_webhook_url,
+            "discordNotifyLive": self.discord_notify_live,
+            "discordNotifyBigGift": self.discord_notify_big_gift,
+            "discordNotifySummary": self.discord_notify_summary,
+        })
 
     def _on_obs_status(self, connected: bool) -> None:
         _safe_update_state(f"{PLUGIN_ID}.state.obs.Connected", str(bool(connected)))
@@ -263,7 +403,7 @@ class TikTok_Client:
             _safe_update_state(f"{PLUGIN_ID}.state.loyalty.Top1Points", "0")
 
     def _award_loyalty(self, user, points: int, msg_delta: int = 0, like_delta: int = 0, diamond_delta: int = 0) -> None:
-        if user is None or points <= 0:
+        if self.is_demo_event or user is None or points <= 0:
             return
         uid = str(getattr(user, "user_id", "") or getattr(user, "nickname", "") or "")
         nick = str(getattr(user, "nickname", "") or uid)
@@ -315,6 +455,8 @@ class TikTok_Client:
         _safe_update_state(f"{PLUGIN_ID}.state.giftAlert.CustomText", formatted)
         _safe_update_state(f"{PLUGIN_ID}.state.giftAlert.Sound", sound_preset)
         self.trigger_bool_event("giftAlert")
+        if self.is_demo_event:
+            return
         if rule.get("obsScene"):
             self.obs.switch_scene(str(rule["obsScene"]))
         if rule.get("obsSourceScene") and rule.get("obsSourceName"):
@@ -326,6 +468,8 @@ class TikTok_Client:
             )
 
     def _evaluate_gift_rules(self, user_name: str, gift_name: str, count_val: int, total_diamonds: int) -> None:
+        if self.is_demo_event:
+            return
         for rule in self.db.list_gift_rules():
             r_name = str(rule.get("giftName") or "").strip().lower()
             if r_name and r_name != "*" and r_name != (gift_name or "").strip().lower():
@@ -337,13 +481,14 @@ class TikTok_Client:
     def test_gift_rule(self, rule_id: str) -> Optional[Dict[str, object]]:
         for rule in self.db.list_gift_rules():
             if rule["id"] == rule_id:
-                self._fire_gift_rule(
-                    rule,
-                    "TestStreamer",
-                    rule.get("giftName") or "Lion",
-                    1,
-                    int(rule.get("minDiamonds") or 100),
-                )
+                with self.demo_event_context():
+                    self._fire_gift_rule(
+                        rule,
+                        "TestStreamer",
+                        rule.get("giftName") or "Lion",
+                        1,
+                        int(rule.get("minDiamonds") or 100),
+                    )
                 return rule
         return None
 
@@ -440,6 +585,8 @@ class TikTok_Client:
         def _loop():
             while not self._timer_stop.wait(timeout=5.0):
                 now = time.monotonic()
+                if self._session_active:
+                    self._update_stream_uptime()
                 for t in self.db.list_timers():
                     if not t.get("enabled"):
                         continue
@@ -466,9 +613,17 @@ class TikTok_Client:
         return dict(self.last_fx)
 
     def _record_analytics_point(self, viewers: Optional[int] = None) -> None:
+        if self.is_demo_event:
+            return
         if viewers is not None:
             self.prev_viewer_count = max(0, int(viewers))
             self.peak_viewers = max(self.peak_viewers, self.prev_viewer_count)
+        now = time.monotonic()
+        # A busy chat can produce hundreds of comments per second.  Sample the
+        # chart instead of letting 30 comments erase minutes of history.
+        if self._last_analytics_at and now - self._last_analytics_at < 5.0:
+            return
+        self._last_analytics_at = now
         self.analytics_series.append({
             "time": time.strftime("%H:%M:%S"),
             "viewers": self.prev_viewer_count,
@@ -476,10 +631,29 @@ class TikTok_Client:
             "lpm": self._prune_and_sum_rate(self._like_times),
         })
 
-    def save_current_session(self) -> Dict[str, object]:
+    def has_session_activity(self) -> bool:
+        return any((
+            self.peak_viewers,
+            self.total_messages,
+            self.total_diamonds,
+            self.current_likes,
+            self.current_followers,
+        ))
+
+    def save_current_session(self, require_active: bool = False) -> Dict[str, object]:
+        # Re-use one id for the whole stream.  live_end, shutdown and manual
+        # save can overlap; previously each call inserted a new row.  The HTTP
+        # manual-save path opts into the active/activity check so a stopped or
+        # empty client cannot create/overwrite history with a stale snapshot.
+        if require_active and (not self._session_active or not self.has_session_activity()):
+            raise ValueError("An active session with activity is required")
+        if not self.current_session_id:
+            self.current_session_id = f"sess_{uuid.uuid4().hex}"
+        started_at = self.session_started_at or time.time()
         return self.db.save_session({
+            "id": self.current_session_id,
             "channel": self.Username or "Local / Demo",
-            "startedAt": self.session_started_at,
+            "startedAt": started_at,
             "endedAt": time.time(),
             "peakViewers": self.peak_viewers,
             "totalLikes": self.current_likes,
@@ -501,6 +675,7 @@ class TikTok_Client:
         cleaned = [str(x).strip() for x in (items or []) if str(x).strip()]
         if len(cleaned) >= 2:
             self.wheel_items = cleaned[:16]
+            self._save_setting("wheelItems", list(self.wheel_items))
         self.last_wheel_spin["items"] = list(self.wheel_items)
         return list(self.wheel_items)
 
@@ -554,14 +729,12 @@ class TikTok_Client:
                     break
         if matched is None:
             return None
-        spent = self.db.spend_points(user_key, int(matched["cost"]))
-        if spent is None and nickname and nickname != user_key:
-            spent = self.db.spend_points(nickname, int(matched["cost"]))
-        if spent is None:
+        red = self.db.redeem_reward(user_key, nickname, matched)
+        if red is None:
             return None
 
         self._sync_loyalty_top_states()
-        red = self.db.create_redemption(spent["user_key"], spent["nickname"], matched)
+        spent = {"user_key": red["userKey"], "nickname": red["nickname"]}
         _safe_update_state(f"{PLUGIN_ID}.state.reward.LastUser", spent["nickname"])
         _safe_update_state(f"{PLUGIN_ID}.state.reward.LastTitle", matched["title"])
         _safe_update_state(f"{PLUGIN_ID}.state.reward.LastCost", matched["cost"])
@@ -582,16 +755,15 @@ class TikTok_Client:
         return self.db.update_redemption_status(redemption_id, status)
 
     def process_next_redemption(self) -> Optional[Dict[str, object]]:
-        for red in self.db.list_redemptions(30):
-            if red["status"] == "pending":
-                self.db.update_redemption_status(red["id"], "done")
-                red["status"] = "done"
-                return red
-        return None
+        # The dashboard shows newest first; the TouchPortal action must process
+        # the oldest pending request first (FIFO), not the newest one.  Query in
+        # the database so a busy queue is not limited to the first 100 rows.
+        return self.db.complete_next_pending_redemption()
 
     # --- Automation: Slow Mode, Welcome, Discord Webhook & Backup --- #
     def set_slow_mode(self, seconds: int) -> int:
         self.slow_mode_sec = max(0, int(seconds or 0))
+        self._persist_automation()
         _safe_update_state(f"{PLUGIN_ID}.state.chat.SlowModeSec", self.slow_mode_sec)
         return self.slow_mode_sec
 
@@ -604,8 +776,18 @@ class TikTok_Client:
             self.welcome_template = str(cfg.get("welcomeTemplate")).strip()
         if "discordWebhookUrl" in cfg:
             url = str(cfg.get("discordWebhookUrl") or "").strip()
-            self.discord_webhook_url = url
-            self.webhook_status = "Ready" if url else "Not Configured"
+            # Blank form fields mean "not changed".  Clearing a secret is an
+            # explicit operation so saving slow mode cannot silently erase it.
+            if url:
+                # Validate before changing the previous known-good value.
+                self.discord_webhook_url = _validate_discord_webhook_url(url)
+            elif cfg.get("clearDiscordWebhook"):
+                self.discord_webhook_url = ""
+            self.webhook_status = "Ready" if self.discord_webhook_url else "Not Configured"
+            _safe_update_state(f"{PLUGIN_ID}.state.automation.WebhookStatus", self.webhook_status)
+        elif cfg.get("clearDiscordWebhook"):
+            self.discord_webhook_url = ""
+            self.webhook_status = "Not Configured"
             _safe_update_state(f"{PLUGIN_ID}.state.automation.WebhookStatus", self.webhook_status)
         if "discordNotifyLive" in cfg:
             self.discord_notify_live = bool(cfg.get("discordNotifyLive"))
@@ -613,6 +795,7 @@ class TikTok_Client:
             self.discord_notify_big_gift = bool(cfg.get("discordNotifyBigGift"))
         if "discordNotifySummary" in cfg:
             self.discord_notify_summary = bool(cfg.get("discordNotifySummary"))
+        self._persist_automation()
         return self.get_automation_state()
 
     def get_automation_state(self) -> Dict[str, object]:
@@ -628,7 +811,12 @@ class TikTok_Client:
         }
 
     def send_discord_webhook(self, message: str, title: str = "", color: int = 0x25F4EE, blocking: bool = False) -> bool:
-        url = (self.discord_webhook_url or "").strip()
+        try:
+            url = _validate_discord_webhook_url(self.discord_webhook_url)
+        except ValueError as exc:
+            self.webhook_status = str(exc)
+            _safe_update_state(f"{PLUGIN_ID}.state.automation.WebhookStatus", self.webhook_status)
+            return False
         if not url or not message:
             return False
 
@@ -637,7 +825,9 @@ class TikTok_Client:
                 payload: Dict[str, object] = {"content": message} if not title else {
                     "embeds": [{"title": title, "description": message, "color": color}]
                 }
-                resp = requests.post(url, json=payload, timeout=5)
+                # A Discord endpoint must never redirect the secret payload to
+                # another host (including a loopback/private-network address).
+                resp = requests.post(url, json=payload, timeout=5, allow_redirects=False)
                 if 200 <= resp.status_code < 300:
                     self.webhook_status = "OK"
                 else:
@@ -679,33 +869,59 @@ class TikTok_Client:
                 "discordNotifyBigGift": self.discord_notify_big_gift,
                 "discordNotifySummary": self.discord_notify_summary,
             },
+            "obsRules": dict(self.obs.rules),
         }
         return backup
 
     def import_config_backup(self, data: Dict[str, object]) -> Dict[str, object]:
+        # Validate network destinations before the database transaction as well;
+        # otherwise a bad URL could be committed before the in-memory setter rejected it.
+        if isinstance(data, dict):
+            settings = data.get("settings") or {}
+            automation = settings.get("automation") if isinstance(settings, dict) else None
+            if isinstance(automation, dict) and str(automation.get("discordWebhookUrl") or "").strip():
+                _validate_discord_webhook_url(automation.get("discordWebhookUrl"))
+        # Storage validates and merges every section in one SQLite transaction.
+        # Only after that commit do we copy the normalized values into memory.
         counts = self.db.import_backup(data)
-        settings = data.get("settings") or {}
-        if isinstance(settings, dict):
-            goals = settings.get("goals") or {}
-            for k in ("Diamonds", "Followers", "Likes"):
-                if k in goals:
-                    self.set_goal(k, int(goals[k]))
-            if settings.get("wheelItems"):
-                self.set_wheel_items(list(settings["wheelItems"]))
-            mod = settings.get("moderation") or {}
-            if isinstance(mod, dict) and ("blockedWords" in mod or "blockLinks" in mod):
+        if data.get("settings"):
+            goals = self.db.get_setting("goals", {})
+            if isinstance(goals, dict):
+                for k in ("Diamonds", "Followers", "Likes"):
+                    if k in goals:
+                        self.set_goal(k, int(goals[k]))
+            wheel_items = self.db.get_setting("wheelItems", [])
+            if isinstance(wheel_items, list) and len(wheel_items) >= 2:
+                self.set_wheel_items(wheel_items)
+            mod = self.db.get_setting("moderation", {})
+            if isinstance(mod, dict):
                 self.set_moderation(mod.get("blockedWords") or [], bool(mod.get("blockLinks")))
-            auto = settings.get("automation") or {}
+            auto = self.db.get_setting("automation", {})
             if isinstance(auto, dict) and auto:
+                auto = dict(auto)
+                try:
+                    if str(auto.get("discordWebhookUrl") or "").strip():
+                        _validate_discord_webhook_url(auto.get("discordWebhookUrl"))
+                except ValueError:
+                    # An invalid legacy URL is never contacted (send_discord_webhook
+                    # validates again); do not let it undo an otherwise valid restore.
+                    auto.pop("discordWebhookUrl", None)
                 self.set_automation_config(auto)
+            obs_rules = self.db.get_setting("obsRules", {})
+            if isinstance(obs_rules, dict) and obs_rules:
+                self.obs.update_rules(obs_rules)
         return counts
 
     def set_status(self, status: str) -> None:
         _safe_update_state(f"{PLUGIN_ID}.state.plugin_status", status)
 
     def set_moderation(self, blocked_words: List[str], block_links: bool) -> None:
-        self.blocked_words = [w.strip().lower() for w in blocked_words if str(w).strip()]
+        self.blocked_words = [str(w).strip().lower() for w in blocked_words if str(w).strip()]
         self.block_links = bool(block_links)
+        self._save_setting("moderation", {
+            "blockedWords": list(self.blocked_words),
+            "blockLinks": self.block_links,
+        })
 
     def get_moderation_state(self) -> Dict[str, object]:
         return {
@@ -777,7 +993,7 @@ class TikTok_Client:
         }
 
     def _record_poll_vote(self, user, text: str) -> bool:
-        if not self.poll_active:
+        if self.is_demo_event or not self.poll_active:
             return False
         token = (text or "").strip().lower()
         choice_idx: Optional[int] = None
@@ -838,7 +1054,7 @@ class TikTok_Client:
         }
 
     def _record_giveaway_entry(self, user, text: str) -> bool:
-        if not self.giveaway_active:
+        if self.is_demo_event or not self.giveaway_active:
             return False
         if (text or "").strip().lower() != self.giveaway_keyword:
             return False
@@ -871,9 +1087,8 @@ class TikTok_Client:
 
     def _update_stream_uptime(self) -> None:
         """Publish elapsed stream uptime in seconds (and a formatted HH:MM:SS string)."""
-        if not getattr(self, "session_started_at", None):
-            return
-        elapsed = int(max(0, time.time() - self.session_started_at))
+        started = self.session_started_at if self._session_active else None
+        elapsed = int(max(0, time.time() - started)) if started else 0
         _safe_update_state(f"{PLUGIN_ID}.state.streamUptime", elapsed)
         _safe_update_state(
             f"{PLUGIN_ID}.state.streamUptimeFormatted",
@@ -887,6 +1102,7 @@ class TikTok_Client:
             return
         safe_target = max(1, int(target or 1))
         self.goals[normalized] = safe_target
+        self._save_setting("goals", dict(self.goals))
         _safe_update_state(f"{PLUGIN_ID}.state.goal.{normalized}Target", safe_target)
         self._update_goal_progress()
 
@@ -910,7 +1126,7 @@ class TikTok_Client:
         return {"topGifters": top_gifters, "topChatters": top_chatters}
 
     def _record_gifter(self, user, diamonds: int) -> None:
-        if diamonds <= 0:
+        if self.is_demo_event or diamonds <= 0:
             return
         name = getattr(user, "nickname", "") if user else ""
         name = name or str(getattr(user, "user_id", "") if user else "Anonim")
@@ -920,6 +1136,8 @@ class TikTok_Client:
         _safe_update_state(f"{PLUGIN_ID}.state.session.TopGifterDiamonds", top_val)
 
     def _record_chatter(self, user) -> None:
+        if self.is_demo_event:
+            return
         name = getattr(user, "nickname", "") if user else ""
         name = name or str(getattr(user, "user_id", "") if user else "Anonim")
         self.session_chatters[name] = self.session_chatters.get(name, 0) + 1
@@ -934,19 +1152,34 @@ class TikTok_Client:
         return sum(item[1] for item in bucket)
 
     def _record_comment_rate(self) -> None:
+        if self.is_demo_event:
+            return
         self._comment_times.append((time.monotonic(), 1))
         _safe_update_state(f"{PLUGIN_ID}.state.session.CommentsPerMin", self._prune_and_sum_rate(self._comment_times))
 
     def _record_like_rate(self, likes: int) -> None:
+        if self.is_demo_event:
+            return
         self._like_times.append((time.monotonic(), max(1, int(likes or 1))))
         _safe_update_state(f"{PLUGIN_ID}.state.session.LikesPerMin", self._prune_and_sum_rate(self._like_times))
 
     def _add_diamonds(self, diamonds: int) -> None:
+        if self.is_demo_event:
+            return
         self.total_diamonds += max(0, int(diamonds or 0))
         _safe_update_state(f"{PLUGIN_ID}.state.session.TotalDiamonds", self.total_diamonds)
         self._update_goal_progress()
 
-    def clear_session_states(self) -> None:
+    def clear_session_states(self, start_session: Optional[bool] = None) -> None:
+        """Reset live counters without inferring a connection from the worker.
+
+        ``isalive`` only means that the retry supervisor is running; it does not
+        mean TikTok is connected.  By default an already active broadcast stays
+        active (with a fresh start time), while a stopped/connecting client
+        remains at zero.  ``on_connect`` explicitly controls the transition.
+        """
+        if start_session is None:
+            start_session = self._session_active
         self.last_5_messages.clear()
         self.last_error = ""
         self.total_diamonds = 0
@@ -956,11 +1189,18 @@ class TikTok_Client:
         self._like_times.clear()
         self._command_last_used.clear()
         self._custom_cmd_cooldowns.clear()
-        self.session_started_at = time.time()
+        # Clearing during a live broadcast starts a fresh session; clearing a
+        # stopped or merely retrying client leaves uptime at zero.
+        self._session_active = bool(start_session)
+        self.session_started_at = time.time() if self._session_active else None
+        self.current_session_id = None
+        self._stream_ended = False
+        self.retry_attempt = 0
         self.peak_viewers = 0
         self.prev_viewer_count = 0
         self.total_messages = 0
         self.analytics_series.clear()
+        self._last_analytics_at = 0.0
         self.poll_active = False
         self.poll_question = ""
         self.poll_options = ["Option 1", "Option 2"]
@@ -986,6 +1226,7 @@ class TikTok_Client:
                 _safe_update_state(f"{PLUGIN_ID}.state.message_{idx}.{field}", "")
             for field in ("Name", "UserID", "CoinsGiven"):
                 _safe_update_state(f"{PLUGIN_ID}.state.top_viewer_{idx}.{field}", "")
+        self._update_stream_uptime()
 
     def set_client(self, tiktok_channel: str, loop: Optional[asyncio.AbstractEventLoop] = None) -> TikTokLiveClient:
         self.tiktok = TikTokLiveClient(
@@ -1030,6 +1271,8 @@ class TikTok_Client:
             self._stop_event.clear()
             self.startup = True
             self.isalive = True
+            self._stream_ended = False
+            self.retry_attempt = 0
             self.thread = threading.Thread(target=self.start_tiktok, daemon=True)
             g_log.info("Starting TikTok thread.")
             self.thread.start()
@@ -1037,7 +1280,6 @@ class TikTok_Client:
     def start_tiktok(self) -> None:
         max_retry_interval = 45
         min_retry_interval = 2
-        retry_attempt = 0
 
         try:
             while self.startup and not self._stop_event.is_set():
@@ -1051,7 +1293,10 @@ class TikTok_Client:
                     client.run()
                     if not self.startup or self._stop_event.is_set():
                         break
-                    self.set_status("Disconnected")
+                    # A live-end is not a manual disconnect.  Keep the loop
+                    # alive so a later broadcast can be picked up, and do not
+                    # overwrite the more useful "Stream Ended" status.
+                    self.set_status("Stream Ended" if self._stream_ended else "Disconnected")
                 except SignatureRateLimitReached as e:
                     wait_s = max(5, int(getattr(e, "retry_after", 15) or 15))
                     self.last_error = f"Rate limit reached, retrying in {wait_s}s ({_format_tiktok_error(e)})"
@@ -1099,20 +1344,26 @@ class TikTok_Client:
                 if not self.startup or self._stop_event.is_set():
                     break
 
-                retry_attempt += 1
-                retry_interval = min(min_retry_interval + retry_attempt, max_retry_interval)
+                self.retry_attempt += 1
+                retry_interval = min(min_retry_interval + self.retry_attempt, max_retry_interval)
                 self._stop_event.wait(timeout=retry_interval)
         finally:
             self.isalive = False
-            self.set_status("Disconnected")
+            if not self._stream_ended:
+                self.set_status("Disconnected")
 
     def stop_TikTok_Thread(self) -> None:
         self.stop_timer_loop()
-        if self.peak_viewers > 0 or self.total_messages > 0 or self.total_diamonds > 0:
+        has_activity = self.has_session_activity()
+        if self._session_active and has_activity:
             try:
                 self.save_current_session()
             except Exception:
                 pass
+        self._session_active = False
+        self.session_started_at = None
+        self.current_session_id = None
+        self._update_stream_uptime()
         with self._lock:
             self.startup = False
             self._stop_event.set()
@@ -1146,6 +1397,7 @@ class TikTok_Client:
 
         self.isalive = False
         self.last_error = ""
+        self._stream_ended = False
         self.set_status("Disconnected")
         g_log.info("THE TIKTOK LIVE CHAT HAS BEEN STOPPED")
 
@@ -1201,7 +1453,7 @@ class TikTok_Client:
             self._award_loyalty(getattr(event, "user", None), max(1, min(20, int(likes_val) // 2 or 1)), like_delta=int(likes_val))
             total_likes_val = getattr(event, "total_likes", "")
             try:
-                if str(total_likes_val).strip() != "":
+                if not self.is_demo_event and str(total_likes_val).strip() != "":
                     self.current_likes = max(self.current_likes, int(total_likes_val))
             except (TypeError, ValueError):
                 pass
@@ -1245,8 +1497,9 @@ class TikTok_Client:
                 _safe_update_state(f"{PLUGIN_ID}.state.bigGift.TotalDiamonds", total_gift_diamonds)
                 await self.update_userStates(user, "bigGift")
                 self.trigger_bool_event("bigGift")
-                self.obs.handle_tiktok_event("bigGift")
-                if self.discord_webhook_url and self.discord_notify_big_gift:
+                if not self.is_demo_event:
+                    self.obs.handle_tiktok_event("bigGift")
+                if not self.is_demo_event and self.discord_webhook_url and self.discord_notify_big_gift:
                     nick = getattr(user, "nickname", "") if user else "Viewer"
                     self.send_discord_webhook(
                         f"**{nick}** {count_val}x **{gift_name}** ({total_gift_diamonds} 💎) gönderdi!",
@@ -1259,7 +1512,7 @@ class TikTok_Client:
             f_user = getattr(event, "user", None)
             self._award_loyalty(f_user, 25)
             try:
-                if str(total_followers_val).strip() != "":
+                if not self.is_demo_event and str(total_followers_val).strip() != "":
                     self.current_followers = max(self.current_followers, int(total_followers_val))
             except (TypeError, ValueError):
                 pass
@@ -1289,7 +1542,8 @@ class TikTok_Client:
 
         elif eventType == "Comment":
             self._record_comment_rate()
-            self.total_messages += 1
+            if not self.is_demo_event:
+                self.total_messages += 1
             self._record_analytics_point()
             user = getattr(event, "user", None)
             self._record_chatter(user)
@@ -1305,9 +1559,12 @@ class TikTok_Client:
                 cmd_name = parts[0].lower()
                 cmd_args = parts[1] if len(parts) > 1 else ""
                 now = time.monotonic()
-                last_used = self._command_last_used.get(cmd_name)
-                if last_used is None or (now - last_used >= self.command_cooldown):
-                    self._command_last_used[cmd_name] = now
+                command_user = str(getattr(user, "user_id", "") or getattr(user, "nickname", "") or "anon")
+                command_key = f"{command_user}:{cmd_name}"
+                last_used = None if self.is_demo_event else self._command_last_used.get(command_key)
+                if self.is_demo_event or last_used is None or (now - last_used >= self.command_cooldown):
+                    if not self.is_demo_event:
+                        self._command_last_used[command_key] = now
                     _safe_update_state(f"{PLUGIN_ID}.state.chatCommand.Command", cmd_name)
                     _safe_update_state(f"{PLUGIN_ID}.state.chatCommand.Args", cmd_args)
                     _safe_update_state(
@@ -1319,6 +1576,10 @@ class TikTok_Client:
                         getattr(user, "user_id", "") if user else "",
                     )
                     self.trigger_bool_event("chatCommand")
+                    if self.is_demo_event:
+                        # The synthetic chat event is useful for overlay/TTS tests,
+                        # but must not read real accounts or execute real automations.
+                        return
                     self.obs.handle_tiktok_event("chatCommand", cmd_name, cmd_args)
 
                     if cmd_name in ("puan", "points") and user is not None:
@@ -1336,19 +1597,20 @@ class TikTok_Client:
                         _safe_update_state(f"{PLUGIN_ID}.state.loyalty.LastQueryUser", top_user)
                         _safe_update_state(f"{PLUGIN_ID}.state.loyalty.LastQueryPoints", top_pts)
                         self.trigger_bool_event("loyaltyQuery")
-                    elif cmd_name in ("cark", "wheel"):
+                    elif cmd_name in ("cark", "wheel") and not self.is_demo_event:
                         nick = str(getattr(user, "nickname", "") if user else "İzleyici")
                         self.spin_wheel(nick)
-                    elif cmd_name in ("odul", "redeem") and cmd_args and user is not None:
+                    elif cmd_name in ("odul", "redeem") and cmd_args and user is not None and not self.is_demo_event:
                         uid = str(getattr(user, "user_id", "") or getattr(user, "nickname", "") or "")
                         nick = str(getattr(user, "nickname", "") or uid)
                         self.redeem_reward(uid, nick, cmd_args)
 
                     for cc in self.db.list_custom_commands():
                         if cc["command"] == cmd_name:
-                            cc_last = self._custom_cmd_cooldowns.get(cmd_name)
+                            custom_key = f"{command_user}:{cmd_name}"
+                            cc_last = self._custom_cmd_cooldowns.get(custom_key)
                             if cc_last is None or (now - cc_last >= max(0, int(cc.get("cooldown") or 0))):
-                                self._custom_cmd_cooldowns[cmd_name] = now
+                                self._custom_cmd_cooldowns[custom_key] = now
                                 nick = str(getattr(user, "nickname", "") if user else "")
                                 resp_text = cc["response"].replace("{user}", nick or "İzleyici")
                                 _safe_update_state(f"{PLUGIN_ID}.state.customCommand.Name", cmd_name)
@@ -1422,7 +1684,8 @@ class TikTok_Client:
             _safe_update_state(f"{PLUGIN_ID}.state.micBattle.Host2.UserID", getattr(users[1], "user_id", "") if len(users) > 1 else "")
             _safe_update_state(f"{PLUGIN_ID}.state.micBattle.Host2.Points", "0" if len(users) > 1 else "")
             self.trigger_bool_event("micBattleStart")
-            self.obs.handle_tiktok_event("micBattleStart")
+            if not self.is_demo_event:
+                self.obs.handle_tiktok_event("micBattleStart")
 
         elif eventType == "MicBattleUpdate":
             status_code = getattr(event, "battle_status", None)
@@ -1445,10 +1708,20 @@ class TikTok_Client:
         room_id = getattr(self.tiktok, "room_id", "?") if self.tiktok else "?"
         g_log.info("Connected to Room ID: %s", room_id)
         self.last_error = ""
-        self.session_started_at = time.time()
+        new_session = not self._session_active
+        if new_session:
+            # Reset the UI first, then explicitly mark the actual connection as
+            # active.  A retrying supervisor must never start the uptime clock.
+            self.clear_session_states(start_session=False)
+            self.session_started_at = time.time()
+            self.current_session_id = None
+            self._session_active = True
+        self._stream_ended = False
+        self.retry_attempt = 0
         self.set_status("Connected")
         self.start_timer_loop()
-        if self.discord_webhook_url and self.discord_notify_live:
+        self._update_stream_uptime()
+        if new_session and not self.is_demo_event and self.discord_webhook_url and self.discord_notify_live:
             self.send_discord_webhook(
                 f"**{self.Username or 'Creator'}** TikTok Live yayını başladı!",
                 title="🔴 Yayın Başladı!",
@@ -1467,7 +1740,8 @@ class TikTok_Client:
     async def on_disconnect(self, event: DisconnectEvent) -> None:
         """When the client disconnects from TikTok Live Chat."""
         g_log.info("Disconnected from TikTok Live Chat")
-        self.set_status("Disconnected")
+        if not self._stream_ended:
+            self.set_status("Disconnected")
 
     async def on_error(self, error: Exception) -> None:
         """Capture runtime errors emitted by TikTokLiveClient while connected."""
@@ -1476,12 +1750,14 @@ class TikTok_Client:
         g_log.warning(f"TikTok client error: {detail}")
 
     async def on_live_end(self, event: LiveEndEvent) -> None:
-        """When the livestream ends."""
+        """When the livestream ends; keep the supervisor ready for the next one."""
+        if self._stream_ended:
+            return
         g_log.info("TikTok Live stream ended.")
-        self.startup = False
-        self._stop_event.set()
+        self._stream_ended = True
         self.stop_timer_loop()
-        if self.peak_viewers > 0 or self.total_messages > 0 or self.total_diamonds > 0:
+        has_activity = self.has_session_activity()
+        if self._session_active and has_activity and not self.is_demo_event:
             saved_s = self.save_current_session()
             if self.discord_webhook_url and self.discord_notify_summary:
                 self.send_discord_webhook(
@@ -1489,6 +1765,10 @@ class TikTok_Client:
                     title="📊 Yayın Özeti",
                     color=0x25F4EE,
                 )
+        self._session_active = False
+        self.session_started_at = None
+        self.current_session_id = None
+        self._update_stream_uptime()
         self.set_status("Stream Ended")
         self.trigger_bool_event("liveEnded")
         if self.tiktok:
@@ -1514,13 +1794,13 @@ class TikTok_Client:
         comment = getattr(event, "comment", "") or ""
         g_log.debug(f"{nickname} -> {comment}")
 
-        if self._is_message_blocked(nickname, comment):
+        if not self.is_demo_event and self._is_message_blocked(nickname, comment):
             self.filtered_count += 1
             _safe_update_state(f"{PLUGIN_ID}.state.moderation.FilteredCount", self.filtered_count)
             g_log.debug(f"Blocked comment from {nickname}")
             return
 
-        if self.slow_mode_sec > 0:
+        if not self.is_demo_event and self.slow_mode_sec > 0:
             ukey = str(getattr(user, "user_id", "") or nickname or "")
             if ukey:
                 now_m = time.monotonic()
@@ -1708,24 +1988,29 @@ class TikTok_Client:
                     types.SimpleNamespace(user=test_user, comment="TouchPortal test mesaji!")
                 )
 
-        asyncio.run(_run())
+        with self.demo_event_context():
+            asyncio.run(_run())
 
 
 tk = TikTok_Client()
 _embedded_web_server = None
+_embedded_web_store = None
 _embedded_web_port: Optional[int] = None
 
 
 def start_embedded_web_dashboard(port: int = 8080) -> None:
-    global _embedded_web_server, _embedded_web_port
-    if _embedded_web_server is not None:
+    global _embedded_web_server, _embedded_web_store, _embedded_web_port
+    if _embedded_web_server is not None and _embedded_web_port == port:
         return
+    if _embedded_web_server is not None:
+        stop_embedded_web_dashboard()
     try:
         from web_server import start_web_server
 
-        srv, _ = start_web_server(host="0.0.0.0", port=port, client=tk)
+        srv, store = start_web_server(host="0.0.0.0", port=port, client=tk)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         _embedded_web_server = srv
+        _embedded_web_store = store
         _embedded_web_port = port
         g_log.info(f"Web Dashboard listening on http://0.0.0.0:{port}")
     except Exception as e:
@@ -1733,15 +2018,27 @@ def start_embedded_web_dashboard(port: int = 8080) -> None:
 
 
 def stop_embedded_web_dashboard() -> None:
-    global _embedded_web_server, _embedded_web_port
+    global _embedded_web_server, _embedded_web_store, _embedded_web_port
+    if _embedded_web_store is not None:
+        try:
+            if _embedded_web_store.on_state_update in STATE_OBSERVERS:
+                STATE_OBSERVERS.remove(_embedded_web_store.on_state_update)
+        except Exception:
+            pass
+    if _embedded_web_store is not None:
+        try:
+            _embedded_web_store.close()
+        except Exception:
+            pass
     if _embedded_web_server is not None:
         try:
             _embedded_web_server.shutdown()
             _embedded_web_server.server_close()
         except Exception:
             pass
-        _embedded_web_server = None
-        _embedded_web_port = None
+    _embedded_web_server = None
+    _embedded_web_store = None
+    _embedded_web_port = None
 
 
 def handleSettings(settings, on_connect: bool = False) -> None:
@@ -1770,7 +2067,12 @@ def handleSettings(settings, on_connect: bool = False) -> None:
     except (TypeError, ValueError):
         web_port = 8080
 
-    if enable_web:
+    if "Enable Web Dashboard" in parsed:
+        if enable_web:
+            start_embedded_web_dashboard(web_port)
+        else:
+            stop_embedded_web_dashboard()
+    elif enable_web:
         start_embedded_web_dashboard(web_port)
 
     if "Blocked Words (comma-separated)" in parsed or "Block Links in Chat & TTS" in parsed:
@@ -1785,11 +2087,15 @@ def handleSettings(settings, on_connect: bool = False) -> None:
     if obs_auto and obs_url:
         tk.obs.connect(obs_url, obs_pw)
 
-    username_changed = new_username != (tk.Username or "")
-    tk.Username = new_username
-
-    if tk.isalive and username_changed:
-        tk.stop_TikTok_Thread()
+    username_changed = "TikTok Username" in parsed and new_username != (tk.Username or "")
+    if username_changed:
+        # Stop and save while the old channel name is still installed.  The
+        # old session must never be written under the new channel.
+        if tk.isalive:
+            tk.stop_TikTok_Thread()
+        tk.clear_session_states()
+    if "TikTok Username" in parsed:
+        tk.Username = new_username
 
     if auto_connect and tk.Username:
         tk.start_thread()

@@ -177,8 +177,11 @@
       dcNotifyLive: "Yayın Açılışı",
       dcNotifyGift: "Büyük Hediye",
       dcNotifySummary: "Yayın Özeti",
+      staticNoticeTitle: "GitHub Pages / Statik Mod:",
+      staticNoticeText: "Canlı TikTok bağlantısı için kendi bilgisayarınızda veya sunucunuzda python web_server.py arka ucunu çalıştırın. Arka uç olmadan Demo Olay Gönder ile simülasyon kullanabilirsiniz.",
       saveAutomationBtn: "Otomasyonu Kaydet",
       testWebhookBtn: "Webhook Test Et",
+      clearWebhookBtn: "Webhook'u Temizle",
       backupTitle: "Ayarları Yedekle & Geri Yükle (JSON)",
       backupDesc: "Tüm hediye kurallarını, özel komutları, timer'ları, ödülleri, puanları ve hedefleri tek JSON dosyası olarak yedekleyin veya geri yükleyin.",
       downloadBackupBtn: "Yedek İndir (.json)",
@@ -301,8 +304,11 @@
       dcNotifyLive: "Stream Start",
       dcNotifyGift: "Big Gift",
       dcNotifySummary: "Stream Summary",
+      staticNoticeTitle: "GitHub Pages / Static Mode:",
+      staticNoticeText: "Run the python web_server.py backend on your computer or server for a live TikTok connection. Without a backend, use Send Demo Event for simulation.",
       saveAutomationBtn: "Save Automation",
       testWebhookBtn: "Test Webhook",
+      clearWebhookBtn: "Clear Webhook",
       backupTitle: "Backup & Restore Settings (JSON)",
       backupDesc: "Export or restore all gift rules, custom commands, timers, rewards, loyalty points, and goals as a single JSON file.",
       downloadBackupBtn: "Download Backup (.json)",
@@ -312,7 +318,10 @@
   let currentLang = localStorage.getItem("tiktoklive_lang") || "tr";
 
   let latestSnapshot = localDemoState;
-  let lastAudioEventKey = "";
+  let dashboardSource = "";
+  let dashboardSnapshotInitialized = false;
+  let audioEventsInitialized = false;
+  const seenAudioEventKeys = new Set();
   let lastGiftAlertSeq = 0;
   let audioCtx = null;
 
@@ -442,6 +451,7 @@
     dcSummaryChk: document.getElementById("dcSummaryChk"),
     webhookStatusBadge: document.getElementById("webhookStatusBadge"),
     testWebhookBtn: document.getElementById("testWebhookBtn"),
+    clearWebhookBtn: document.getElementById("clearWebhookBtn"),
     downloadBackupBtn: document.getElementById("downloadBackupBtn"),
     restoreFileInput: document.getElementById("restoreFileInput"),
     restoreBackupBtn: document.getElementById("restoreBackupBtn"),
@@ -513,9 +523,34 @@
   }
 
   function escapeHtml(text) {
-    const div = document.createElement("div");
-    div.textContent = text == null ? "" : String(text);
-    return div.innerHTML;
+    // This helper is used in both text nodes and quoted data-* attributes.
+    // Escaping quotes as well as angle brackets is essential: div.innerHTML
+    // alone leaves quotes untouched and allowed chat text to inject handlers.
+    const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+    return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => entities[ch]);
+  }
+
+  function safeHttpUrl(value, fallback = "") {
+    try {
+      const url = new URL(String(value || ""), window.location.href);
+      return ["http:", "https:"].includes(url.protocol) ? url.href : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function safeAudioUrl(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    try {
+      const url = new URL(raw, window.location.href);
+      if (url.protocol === "data:") {
+        return /^data:audio\/[a-z0-9.+-]+(?:[;,]|$)/i.test(raw) ? url.href : "";
+      }
+      return ["http:", "https:", "blob:"].includes(url.protocol) ? url.href : "";
+    } catch {
+      return "";
+    }
   }
 
   function updateStatusBadge(status) {
@@ -532,9 +567,10 @@
   }
 
   function playPresetOrAudio(preset, customAudio) {
-    if (customAudio) {
+    const audioUrl = safeAudioUrl(customAudio);
+    if (audioUrl) {
       try {
-        const a = new Audio(customAudio);
+        const a = new Audio(audioUrl);
         a.volume = Number(els.audioVolumeRange?.value || 0.6);
         a.play().catch(() => {});
         return;
@@ -606,24 +642,47 @@
     }
   }
 
-  function handleAudioForEvents(events) {
-    const latest = events && events[0];
-    if (!latest) return;
-    const key = `${latest.time}|${latest.kind}|${latest.user}|${latest.summary}`;
-    if (key === lastAudioEventKey) return;
-    lastAudioEventKey = key;
+  function audioEventKey(ev) {
+    const identity = ev.id != null
+      ? `id:${ev.id}`
+      : `fallback:${ev.time}|${ev.kind}|${ev.user}|${ev.summary}`;
+    return `${dashboardSource}:${identity}`;
+  }
 
+  function playAudioForEvent(latest) {
+    const summary = String(latest.summary || "");
     if (["newFollower", "newGift", "bigGift", "micBattleStart", "newEnvelope"].includes(latest.kind)) {
       playAlertTone(latest.kind);
     }
 
     if (els.ttsEnabledChk?.checked) {
       const cmdOnly = Boolean(els.ttsCmdOnlyChk?.checked);
-      if (latest.kind === "chatCommand" && latest.summary.toLowerCase().startsWith("!tts ")) {
-        speakText(`${latest.user || "İzleyici"} diyor ki: ${latest.summary.slice(5)}`);
+      if (latest.kind === "chatCommand" && summary.toLowerCase().startsWith("!tts ")) {
+        speakText(`${latest.user || "İzleyici"} diyor ki: ${summary.slice(5)}`);
       } else if (!cmdOnly && (latest.kind === "newComment" || latest.kind === "newQuestion")) {
-        speakText(`${latest.user || "İzleyici"}: ${latest.summary}`);
+        speakText(`${latest.user || "İzleyici"}: ${summary}`);
       }
+    }
+  }
+
+  function handleAudioForEvents(events) {
+    const list = Array.isArray(events) ? events : [];
+    if (!audioEventsInitialized) {
+      // Initial history is current state, not a backlog to replay on page load.
+      list.forEach((ev) => seenAudioEventKeys.add(audioEventKey(ev)));
+      audioEventsInitialized = true;
+      return;
+    }
+    // The API returns newest first. Preserve every unseen event in a burst in
+    // chronological order rather than dropping all but events[0].
+    list.filter((ev) => !seenAudioEventKeys.has(audioEventKey(ev)))
+      .reverse()
+      .forEach((ev) => {
+        seenAudioEventKeys.add(audioEventKey(ev));
+        playAudioForEvent(ev);
+      });
+    while (seenAudioEventKeys.size > 500) {
+      seenAudioEventKeys.delete(seenAudioEventKeys.values().next().value);
     }
   }
 
@@ -730,7 +789,7 @@
     if (document.activeElement !== els.modBlockedWordsInput && !els.modBlockedWordsInput.dataset.edited) {
       els.modBlockedWordsInput.value = (mod.blockedWords || []).join(", ");
     }
-    els.modBlockLinksChk.checked = Boolean(mod.blockLinks);
+    if (!els.modBlockLinksChk.dataset.edited) els.modBlockLinksChk.checked = Boolean(mod.blockLinks);
   }
 
   function renderObs(obs) {
@@ -748,7 +807,7 @@
       if (document.activeElement !== els.obsBattleSceneInput && !els.obsBattleSceneInput.dataset.edited) {
         els.obsBattleSceneInput.value = obs.rules.battleScene || "";
       }
-      els.obsAllowCmdChk.checked = Boolean(obs.rules.allowSceneCommand);
+      if (!els.obsAllowCmdChk.dataset.edited) els.obsAllowCmdChk.checked = Boolean(obs.rules.allowSceneCommand);
     }
     if (els.obsScenesWrap && els.obsScenesList) {
       const scenes = obs.scenes || [];
@@ -1097,16 +1156,30 @@
     if (els.slowModeInput && document.activeElement !== els.slowModeInput && !els.slowModeInput.dataset.edited) {
       els.slowModeInput.value = auto.slowModeSec ?? 0;
     }
-    if (els.welcomeEnabledChk) els.welcomeEnabledChk.checked = Boolean(auto.welcomeEnabled);
+    if (els.welcomeEnabledChk && !els.welcomeEnabledChk.dataset.edited) {
+      els.welcomeEnabledChk.checked = Boolean(auto.welcomeEnabled);
+    }
     if (els.welcomeTplInput && document.activeElement !== els.welcomeTplInput && !els.welcomeTplInput.dataset.edited) {
       els.welcomeTplInput.value = auto.welcomeTemplate || "Hoş geldin {user}!";
     }
-    if (els.dcLiveChk) els.dcLiveChk.checked = auto.discordNotifyLive !== false;
-    if (els.dcGiftChk) els.dcGiftChk.checked = auto.discordNotifyBigGift !== false;
-    if (els.dcSummaryChk) els.dcSummaryChk.checked = auto.discordNotifySummary !== false;
+    if (els.dcLiveChk && !els.dcLiveChk.dataset.edited) els.dcLiveChk.checked = auto.discordNotifyLive !== false;
+    if (els.dcGiftChk && !els.dcGiftChk.dataset.edited) els.dcGiftChk.checked = auto.discordNotifyBigGift !== false;
+    if (els.dcSummaryChk && !els.dcSummaryChk.dataset.edited) els.dcSummaryChk.checked = auto.discordNotifySummary !== false;
   }
 
   function renderSnapshot(snap) {
+    const nextSource = snap === localDemoState ? "local-demo" : String(snap.instanceId || "live");
+    const sourceChanged = Boolean(dashboardSource && dashboardSource !== nextSource);
+    const initialSnapshot = !dashboardSnapshotInitialized || sourceChanged;
+    if (sourceChanged) {
+      // Sequence numbers restart with the Python process; never compare them
+      // across different backend instances or against the local demo source.
+      lastGiftAlertSeq = 0;
+      audioEventsInitialized = false;
+      seenAudioEventKeys.clear();
+    }
+    dashboardSource = nextSource;
+    dashboardSnapshotInitialized = true;
     latestSnapshot = snap;
     updateStatusBadge(snap.status);
     els.metricViewers.textContent = snap.metrics?.viewers ?? "0";
@@ -1134,13 +1207,18 @@
     renderWheel(snap.wheel);
     renderRewards(snap.rewards);
     renderAutomation(snap.automation);
-    if (snap.giftAlert && snap.giftAlert.seq && snap.giftAlert.seq !== lastGiftAlertSeq) {
-      lastGiftAlertSeq = snap.giftAlert.seq;
-      if (els.soundEnabledChk?.checked) {
-        playPresetOrAudio(snap.giftAlert.sound || "chime", snap.giftAlert.customAudio || "");
-      }
-      if (els.ttsEnabledChk?.checked && snap.giftAlert.customText) {
-        speakText(snap.giftAlert.customText);
+    if (snap.giftAlert && snap.giftAlert.seq) {
+      const seq = Number(snap.giftAlert.seq) || 0;
+      const isNew = seq !== lastGiftAlertSeq;
+      lastGiftAlertSeq = seq;
+      // The first status response describes existing state, not a new alert.
+      if (isNew && !initialSnapshot) {
+        if (els.soundEnabledChk?.checked) {
+          playPresetOrAudio(snap.giftAlert.sound || "chime", snap.giftAlert.customAudio || "");
+        }
+        if (els.ttsEnabledChk?.checked && snap.giftAlert.customText) {
+          speakText(snap.giftAlert.customText);
+        }
       }
     }
     handleAudioForEvents(snap.events);
@@ -1156,11 +1234,13 @@
       els.usernameInput.value = snap.username;
     }
 
-    const shareUrl = snap.metrics?.shareUrl;
+    const shareUrl = safeHttpUrl(snap.metrics?.shareUrl);
     if (shareUrl) {
       els.shareUrlLink.href = shareUrl;
+      els.shareUrlLink.rel = "noopener noreferrer";
       els.shareUrlLink.classList.remove("hidden");
     } else {
+      els.shareUrlLink.removeAttribute("href");
       els.shareUrlLink.classList.add("hidden");
     }
 
@@ -1400,7 +1480,7 @@
         .map(
           (rel) => `
         <div class="info-item">
-          <h3><a href="${escapeHtml(rel.html_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(rel.tag_name || rel.name)}</a></h3>
+          <h3><a href="${escapeHtml(safeHttpUrl(rel.html_url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(rel.tag_name || rel.name)}</a></h3>
           <p>${escapeHtml(rel.body || "TouchPortal eklenti paketi")}</p>
         </div>`
         )
@@ -1428,21 +1508,25 @@
   }
 
   function startSSE() {
-    if (!isLiveBackend || typeof EventSource === "undefined") return;
+    if (!isLiveBackend) return;
     if (eventSource) eventSource.close();
-    eventSource = new EventSource(apiUrl("/api/events"));
-    eventSource.onmessage = (ev) => {
-      try {
-        const payload = JSON.parse(ev.data);
-        if (payload.type === "snapshot") {
-          renderSnapshot(payload.snapshot);
-        } else if (payload.type === "state" || payload.type === "event") {
-          scheduleStatusRefresh();
-        }
-      } catch {
-        // Ignore malformed SSE frame
+    const onPayload = (payload) => {
+      if (payload.type === "snapshot") {
+        renderSnapshot(payload.snapshot);
+      } else if (payload.type === "state" || payload.type === "event") {
+        scheduleStatusRefresh();
       }
     };
+    if (!apiToken && typeof EventSource !== "undefined") {
+      eventSource = new EventSource(apiUrl("/api/events"));
+      eventSource.onmessage = (ev) => {
+        try { onPayload(JSON.parse(ev.data)); } catch { /* Ignore malformed SSE frame. */ }
+      };
+      return;
+    }
+    if (typeof window.createLiveEventStream === "function") {
+      eventSource = window.createLiveEventStream(apiUrl("/api/events"), onPayload, scheduleStatusRefresh);
+    }
   }
 
   async function tryConnectBackend(candidateBase) {
@@ -1459,12 +1543,14 @@
           }
           els.modeBadge.textContent = clean === "." ? "Canlı Python Sunucusu" : "Uzak Python Sunucusu";
           els.modeBadge.className = "pill pill-live";
+          // The static-mode warning is only for a page without a live backend,
+          // not for a successfully connected remote backend.
+          els.staticNotice.classList.add("hidden");
+          els.backendForm.classList.toggle("hidden", clean === ".");
+          els.clearBackendBtn.classList.toggle("hidden", clean === ".");
           if (clean === ".") {
-            els.staticNotice.classList.add("hidden");
             els.overlayLink.href = "./overlay.html";
           } else {
-            els.staticNotice.classList.remove("hidden");
-            els.clearBackendBtn.classList.remove("hidden");
             els.overlayLink.href = `./overlay.html?backend=${encodeURIComponent(clean)}`;
           }
           const st = await fetch(apiUrl("/api/status"), { cache: "no-store" });
@@ -1493,6 +1579,7 @@
     els.modeBadge.textContent = "GitHub Pages / Statik Mod";
     els.modeBadge.className = "pill pill-warn";
     els.staticNotice.classList.remove("hidden");
+    els.backendForm.classList.remove("hidden");
     updateStatusBadge("Static Preview");
   }
 
@@ -1530,9 +1617,12 @@
     apiBase = ".";
     els.backendUrlInput.value = "";
     els.clearBackendBtn.classList.add("hidden");
+    els.staticNotice.classList.remove("hidden");
+    els.backendForm.classList.remove("hidden");
     els.modeBadge.textContent = "GitHub Pages / Statik Mod";
     els.modeBadge.className = "pill pill-warn";
     updateStatusBadge("Static Preview");
+    renderSnapshot(localDemoState);
     showToast("Uzak sunucu bağlantısı sıfırlandı.");
   });
 
@@ -1819,9 +1909,23 @@
     URL.revokeObjectURL(url);
   }
 
-  els.exportJsonBtn.addEventListener("click", () => {
+  async function downloadAuthenticated(path, filename) {
+    try {
+      const resp = await fetch(apiUrl(path));
+      if (!resp.ok) {
+        showToast("Dosya indirilemedi (yetki kontrol edin).");
+        return;
+      }
+      downloadBlob(filename, await resp.blob(), resp.headers.get("Content-Type") || "application/octet-stream");
+      showToast("Dosya indirildi.");
+    } catch {
+      showToast("Dosya indirilemedi.");
+    }
+  }
+
+  els.exportJsonBtn.addEventListener("click", async () => {
     if (isLiveBackend) {
-      window.open(apiUrl("/api/export.json"), "_blank");
+      await downloadAuthenticated("/api/export.json", "tiktok-live-events.json");
       return;
     }
     downloadBlob(
@@ -1832,9 +1936,9 @@
     showToast("JSON dışa aktarıldı.");
   });
 
-  els.exportCsvBtn.addEventListener("click", () => {
+  els.exportCsvBtn.addEventListener("click", async () => {
     if (isLiveBackend) {
-      window.open(apiUrl("/api/export.csv"), "_blank");
+      await downloadAuthenticated("/api/export.csv", "tiktok-live-events.csv");
       return;
     }
     const rows = [["time", "kind", "user", "summary"]];
@@ -1991,6 +2095,7 @@
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data.snapshot) {
         delete els.modBlockedWordsInput.dataset.edited;
+        delete els.modBlockLinksChk.dataset.edited;
         renderSnapshot(data.snapshot);
         showToast("Moderasyon filtresi kaydedildi.");
       } else {
@@ -2045,6 +2150,7 @@
       if (resp.ok && data.snapshot) {
         delete els.obsBigGiftSceneInput.dataset.edited;
         delete els.obsBattleSceneInput.dataset.edited;
+        delete els.obsAllowCmdChk.dataset.edited;
         renderSnapshot(data.snapshot);
         showToast("OBS otomasyon kuralları kaydedildi.");
       }
@@ -2439,6 +2545,8 @@
       if (resp.ok && data.snapshot) {
         renderSnapshot(data.snapshot);
         showToast("Yayın oturumu geçmişe kaydedildi!");
+      } else {
+        showToast(data.error || "Oturum kaydedilemedi.");
       }
     } catch {
       showToast("Oturum kaydedilemedi.");
@@ -2643,9 +2751,9 @@
     }
   });
 
-  els.exportSessionsCsvBtn?.addEventListener("click", () => {
+  els.exportSessionsCsvBtn?.addEventListener("click", async () => {
     if (isLiveBackend) {
-      window.open(apiUrl("/api/sessions.csv"), "_blank", "noopener");
+      await downloadAuthenticated("/api/sessions.csv", "tiktok-sessions-history.csv");
       return;
     }
     const rows = ["session_id,channel,started_at,ended_at,peak_viewers,total_diamonds,total_likes,total_messages"];
@@ -2686,6 +2794,8 @@
       });
       if (resp.ok) {
         els.authBanner?.classList.add("hidden");
+        startSSE();
+        scheduleStatusRefresh();
         showToast("API Token doğrulandı!");
       } else {
         showToast("Geçersiz API Token!");
@@ -2697,6 +2807,10 @@
 
   els.slowModeInput?.addEventListener("input", () => { els.slowModeInput.dataset.edited = "1"; });
   els.welcomeTplInput?.addEventListener("input", () => { els.welcomeTplInput.dataset.edited = "1"; });
+  [
+    els.welcomeEnabledChk, els.dcLiveChk, els.dcGiftChk, els.dcSummaryChk,
+    els.modBlockLinksChk, els.obsAllowCmdChk,
+  ].forEach((el) => el?.addEventListener("change", () => { el.dataset.edited = "1"; }));
 
   els.automationForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2705,15 +2819,25 @@
       slowModeSec: Math.max(0, Number(els.slowModeInput?.value || 0)),
       welcomeEnabled: Boolean(els.welcomeEnabledChk?.checked),
       welcomeTemplate: (els.welcomeTplInput?.value || "").trim() || "Hoş geldin {user}!",
-      discordWebhookUrl: (els.discordWebhookInput?.value || "").trim(),
       discordNotifyLive: Boolean(els.dcLiveChk?.checked),
       discordNotifyBigGift: Boolean(els.dcGiftChk?.checked),
       discordNotifySummary: Boolean(els.dcSummaryChk?.checked),
     };
-    if (els.slowModeInput) delete els.slowModeInput.dataset.edited;
-    if (els.welcomeTplInput) delete els.welcomeTplInput.dataset.edited;
+    const webhookUrl = (els.discordWebhookInput?.value || "").trim();
+    // Do not send an empty secret field when the user only changed slow mode
+    // or a checkbox.  The explicit Clear Webhook button handles removal.
+    if (webhookUrl) payload.discordWebhookUrl = webhookUrl;
+    const clearDirtyFlags = () => {
+      [els.slowModeInput, els.welcomeTplInput, els.welcomeEnabledChk, els.dcLiveChk, els.dcGiftChk, els.dcSummaryChk]
+        .forEach((el) => { if (el) delete el.dataset.edited; });
+    };
     if (!isLiveBackend) {
-      localDemoState.automation = { ...localDemoState.automation, ...payload, discordConfigured: Boolean(payload.discordWebhookUrl) };
+      localDemoState.automation = {
+        ...localDemoState.automation,
+        ...payload,
+        discordConfigured: webhookUrl ? true : localDemoState.automation.discordConfigured,
+      };
+      clearDirtyFlags();
       renderSnapshot(localDemoState);
       showToast("Demo otomasyon ayarları güncellendi.");
       return;
@@ -2725,10 +2849,39 @@
     });
     const data = await resp.json().catch(() => ({}));
     if (resp.ok && data.snapshot) {
+      clearDirtyFlags();
+      if (els.discordWebhookInput) els.discordWebhookInput.value = "";
       renderSnapshot(data.snapshot);
       showToast("Otomasyon ve Webhook ayarları kaydedildi!");
     } else {
       showToast(data.error || "Kaydedilemedi.");
+    }
+  });
+
+  els.clearWebhookBtn?.addEventListener("click", async () => {
+    if (!isLiveBackend) {
+      localDemoState.automation.discordConfigured = false;
+      localDemoState.automation.webhookStatus = "Not Configured";
+      if (els.discordWebhookInput) els.discordWebhookInput.value = "";
+      renderSnapshot(localDemoState);
+      return;
+    }
+    try {
+      const resp = await fetch(apiUrl("/api/automation"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "save", clearDiscordWebhook: true }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.snapshot) {
+        if (els.discordWebhookInput) els.discordWebhookInput.value = "";
+        renderSnapshot(data.snapshot);
+        showToast("Discord Webhook temizlendi.");
+      } else {
+        showToast(data.error || "Webhook temizlenemedi.");
+      }
+    } catch {
+      showToast("Sunucuyla iletişim kurulamadı.");
     }
   });
 

@@ -254,7 +254,7 @@ body.theme-minimal .chat-bubble {
 
 .chat-author {
   font-weight: 700;
-  color: #25f4ee;
+  color: var(--accent);
   margin-right: 6px;
 }
 

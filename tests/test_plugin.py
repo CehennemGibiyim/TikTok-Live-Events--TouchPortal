@@ -11,12 +11,40 @@ import urllib.request
 import zipfile
 from unittest.mock import MagicMock, patch
 
+# The module-level plugin client must not create or modify the user's real DB
+# when the test suite is imported.
+_TEST_ROOT = tempfile.TemporaryDirectory(prefix="tiktok-plugin-tests-")
+os.environ["TIKTOK_LIVE_DB_PATH"] = os.path.join(_TEST_ROOT.name, "global.db")
+
 import TPPEntry
 import main as plugin_main
 import update_check
 import web_server
 from scripts.generate_web_data import build_catalog
 from TouchPortalAPI import sdk_tools
+
+
+def isolated_client(test_case, filename="stream.db"):
+    """Create a client whose SQLite file is removed after the test."""
+    tmpdir = tempfile.TemporaryDirectory()
+    test_case.addCleanup(tmpdir.cleanup)
+    return plugin_main.TikTok_Client(db_path=os.path.join(tmpdir.name, filename))
+
+
+def connect_client_with_activity(client):
+    """Simulate a real connected session for manual-save endpoint tests."""
+    client.tiktok = MagicMock()
+    client.tiktok.room_id = 12345
+    client.tiktok.room_info = {"share_url": "https://www.tiktok.com/@viewer/live"}
+    asyncio.run(client.on_connect(types.SimpleNamespace()))
+    user = types.SimpleNamespace(
+        nickname="Viewer",
+        user_id=1001,
+        info=types.SimpleNamespace(followers=10, follow_role=0),
+        avatar=types.SimpleNamespace(urls=[]),
+    )
+    asyncio.run(client.on_comment(types.SimpleNamespace(user=user, comment="hello")))
+    client.stop_timer_loop()
 
 
 class TestUpdateCheck(unittest.TestCase):
@@ -86,9 +114,10 @@ class TestTikTokClientHandlers(unittest.IsolatedAsyncioTestCase):
         self.mock_tp = MagicMock()
         self.tp_patch = patch.object(plugin_main, "TPClient", self.mock_tp)
         self.tp_patch.start()
-        self.client = plugin_main.TikTok_Client()
+        self.client = isolated_client(self)
 
     def tearDown(self):
+        self.client.stop_TikTok_Thread()
         self.tp_patch.stop()
 
     def _make_user(self, nickname="Alice", user_id=123, followers=42, follow_role=1, urls=None):
@@ -270,7 +299,7 @@ class TestPluginControls(unittest.TestCase):
         self.mock_tp = MagicMock()
         self.tp_patch = patch.object(plugin_main, "TPClient", self.mock_tp)
         self.tp_patch.start()
-        plugin_main.tk = plugin_main.TikTok_Client()
+        plugin_main.tk = isolated_client(self)
 
     def tearDown(self):
         plugin_main.tk.stop_TikTok_Thread()
@@ -298,7 +327,10 @@ class TestPluginControls(unittest.TestCase):
         plugin_main.onAction(
             {"actionId": f"{TPPEntry.PLUGIN_ID}.act.TriggerTest", "data": [{"value": "Gift"}]}
         )
-        self.assertGreaterEqual(plugin_main.tk.total_diamonds, 5)
+        # Test events are for UI verification only; they must not create real
+        # session totals or persistent loyalty rows.
+        self.assertEqual(plugin_main.tk.total_diamonds, 0)
+        self.assertEqual(plugin_main.tk.get_loyalty_state()["totalUsers"], 0)
 
         plugin_main.onAction({"actionId": f"{TPPEntry.PLUGIN_ID}.act.ClearChat", "data": []})
         self.assertEqual(plugin_main.tk.total_diamonds, 0)
@@ -316,13 +348,13 @@ class TestPluginControls(unittest.TestCase):
         self.assertIn("Failed to fetch room id", formatted)
         self.assertIn("ConnectionError: TLS/SSL connection closed", formatted)
 
-        client = plugin_main.TikTok_Client()
+        client = isolated_client(self, "error.db")
         client.last_error = formatted
         client.stop_TikTok_Thread()
         self.assertEqual(client.last_error, "")
 
     def test_message_avatar_is_cleared_when_missing(self):
-        client = plugin_main.TikTok_Client()
+        client = isolated_client(self, "avatar.db")
         emitted = []
         plugin_main.STATE_OBSERVERS.append(lambda sid, val: emitted.append((sid, val)))
         try:
@@ -398,7 +430,7 @@ class TestPluginControls(unittest.TestCase):
         self.assertIsInstance(secret, str)
         self.assertEqual(len(secret), 44)
 
-        client = plugin_main.TikTok_Client()
+        client = isolated_client(self, "moderation.db")
         client.set_moderation(["spamword"], block_links=True)
 
         u1 = types.SimpleNamespace(nickname="Alice", user_id=11, info=types.SimpleNamespace(followers=10, follow_role=0), avatar=types.SimpleNamespace(urls=[]))
@@ -460,7 +492,7 @@ class TestWebDashboardAndCatalog(unittest.TestCase):
         self.assertGreater(catalog["stats"]["eventsCount"], 10)
 
     def test_web_server_endpoints_and_demo(self):
-        client = plugin_main.TikTok_Client()
+        client = isolated_client(self, "web.db")
         server, store = web_server.start_web_server(host="127.0.0.1", port=0, client=client)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -751,6 +783,7 @@ class TestWebDashboardAndCatalog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             client = plugin_main.TikTok_Client(db_path=os.path.join(tmpdir, "v120_api.db"))
             client.Username = "DemoLive"
+            connect_client_with_activity(client)
             server, store = web_server.start_web_server(host="127.0.0.1", port=0, client=client)
             port = server.server_address[1]
             t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -834,6 +867,7 @@ class TestWebDashboardAndCatalog(unittest.TestCase):
             self.assertEqual(done["status"], "done")
 
             # Web endpoints & /api/sessions.csv
+            connect_client_with_activity(client)
             server, store = web_server.start_web_server(host="127.0.0.1", port=0, client=client)
             port = server.server_address[1]
             t = threading.Thread(target=server.serve_forever, daemon=True)

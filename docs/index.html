@@ -58,12 +58,12 @@
       </div>
 
       <div id="staticNotice" class="notice hidden">
-        <div data-i18n="staticNoticeText">
-          <strong>GitHub Pages / Statik Mod:</strong> GitHub Pages yalnızca statik dosyaları barındırdığı için canlı TikTok bağlantısı kurarken
-          kendi bilgisayarınızda veya sunucunuzda çalışan <code>python web_server.py</code> arka ucuna bağlanmanız gerekir. Arka uç olmadan
-          <strong>Demo Olay Gönder</strong> butonuyla simülasyon modunu kullanabilirsiniz.
+        <div>
+          <strong data-i18n="staticNoticeTitle">GitHub Pages / Statik Mod:</strong>
+          <span data-i18n="staticNoticeText">GitHub Pages yalnızca statik dosyaları barındırdığı için canlı TikTok bağlantısı kurarken kendi bilgisayarınızda veya sunucunuzda çalışan <code>python web_server.py</code> arka ucuna bağlanmanız gerekir.</span>
         </div>
-        <form id="backendForm" class="backend-form">
+      </div>
+      <form id="backendForm" class="backend-form card control-bar">
           <label for="backendUrlInput" class="sr-only">Canlı Python Sunucu URL</label>
           <input
             id="backendUrlInput"
@@ -73,8 +73,7 @@
           />
           <button type="submit" class="btn btn-secondary" data-i18n="connectServerBtn">Sunucuya Bağlan</button>
           <button type="button" id="clearBackendBtn" class="btn btn-ghost hidden" data-i18n="resetBackendBtn">Bağlantıyı Sıfırla</button>
-        </form>
-      </div>
+      </form>
 
       <div id="authBanner" class="notice hidden">
         <div>
@@ -574,6 +573,7 @@
             <div class="inline-row">
               <button type="submit" class="btn btn-primary btn-sm" data-i18n="saveAutomationBtn">Otomasyonu Kaydet</button>
               <button type="button" id="testWebhookBtn" class="btn btn-secondary btn-sm" data-i18n="testWebhookBtn">Webhook Test Et</button>
+              <button type="button" id="clearWebhookBtn" class="btn btn-ghost btn-sm" data-i18n="clearWebhookBtn">Webhook'u Temizle</button>
             </div>
           </form>
         </section>
@@ -671,6 +671,7 @@ tppsdk -v entry.tp</code></pre>
   </main>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="./sse.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

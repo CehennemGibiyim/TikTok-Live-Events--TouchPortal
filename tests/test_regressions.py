@@ -401,6 +401,128 @@ class TestDataSafety(RegressionTestCase):
         self.assertTrue(client.resolve_redemption(redemption["id"], "cancelled"))
         self.assertEqual(client.db.get_user_points("viewer")["points"], 100)
 
+    def test_cancel_refund_refreshes_touchportal_loyalty_state(self):
+        client = make_client(self)
+        client.save_reward({"id": "song", "title": "Song", "cost": 100})
+        client.add_loyalty_points("viewer", 100)
+        redemption = client.redeem_reward("viewer", "viewer", "Song")
+        plugin_main.TPClient.reset_mock()
+
+        self.assertTrue(client.resolve_redemption(redemption["id"], "cancelled"))
+
+        calls = {c.args[0]: c.args[1] for c in plugin_main.TPClient.stateUpdate.call_args_list}
+        prefix = f"{plugin_main.PLUGIN_ID}.state.loyalty"
+        self.assertEqual(calls.get(f"{prefix}.Top1User"), "viewer")
+        self.assertEqual(calls.get(f"{prefix}.Top1Points"), "100")
+
+    def test_clear_and_restore_refresh_touchportal_loyalty_state(self):
+        client = make_client(self)
+        client.save_reward({"id": "song", "title": "Song", "cost": 100})
+        client.add_loyalty_points("viewer", 100)
+        client.redeem_reward("viewer", "viewer", "Song")
+        plugin_main.TPClient.reset_mock()
+
+        client.clear_redemptions()
+        calls = {c.args[0]: c.args[1] for c in plugin_main.TPClient.stateUpdate.call_args_list}
+        prefix = f"{plugin_main.PLUGIN_ID}.state.loyalty"
+        self.assertEqual(calls.get(f"{prefix}.Top1Points"), "100")
+
+        backup = client.export_config_backup()
+        backup["loyaltyPoints"] = []
+        plugin_main.TPClient.reset_mock()
+        client.import_config_backup(backup)
+        calls = {c.args[0]: c.args[1] for c in plugin_main.TPClient.stateUpdate.call_args_list}
+        self.assertEqual(calls.get(f"{prefix}.Top1User"), "")
+        self.assertEqual(calls.get(f"{prefix}.Top1Points"), "0")
+
+    def test_touchportal_connect_restores_persisted_loyalty_state(self):
+        client = make_client(self)
+        client.add_loyalty_points("persisted", 75)
+        plugin_main.TPClient.reset_mock()
+        with patch.object(plugin_main, "tk", client), patch.object(
+            plugin_main, "plugin_update_check", return_value=(False, None)
+        ):
+            plugin_main.onConnect({})
+
+        calls = {c.args[0]: c.args[1] for c in plugin_main.TPClient.stateUpdate.call_args_list}
+        prefix = f"{plugin_main.PLUGIN_ID}.state.loyalty"
+        self.assertEqual(calls.get(f"{prefix}.Top1User"), "persisted")
+        self.assertEqual(calls.get(f"{prefix}.Top1Points"), "75")
+
+    def test_touchportal_connect_restores_goal_and_automation_states(self):
+        client = make_client(self)
+        client.set_goal("Diamonds", 250)
+        client.set_goal("Followers", 500)
+        client.set_goal("Likes", 750)
+        client.set_automation_config({
+            "slowModeSec": 9,
+            "discordWebhookUrl": "https://discord.com/api/webhooks/123/token",
+        })
+        plugin_main.TPClient.reset_mock()
+
+        with patch.object(plugin_main, "tk", client), patch.object(
+            plugin_main, "plugin_update_check", return_value=(False, None)
+        ):
+            plugin_main.onConnect({})
+
+        calls = {c.args[0]: c.args[1] for c in plugin_main.TPClient.stateUpdate.call_args_list}
+        prefix = f"{plugin_main.PLUGIN_ID}.state"
+        self.assertEqual(calls.get(f"{prefix}.goal.DiamondsTarget"), "250")
+        self.assertEqual(calls.get(f"{prefix}.goal.FollowersTarget"), "500")
+        self.assertEqual(calls.get(f"{prefix}.goal.LikesTarget"), "750")
+        self.assertEqual(calls.get(f"{prefix}.goal.DiamondsProgress"), "0")
+        self.assertEqual(calls.get(f"{prefix}.chat.SlowModeSec"), "9")
+        self.assertEqual(calls.get(f"{prefix}.automation.WebhookStatus"), "Ready")
+
+    def test_settings_preserve_zero_cooldown_and_clamp_gift_threshold(self):
+        client = make_client(self)
+        with patch.object(plugin_main, "tk", client):
+            plugin_main.handleSettings([{
+                "Chat Command Cooldown (sec)": 0,
+                "Big Gift Diamond Threshold": 0,
+            }])
+            self.assertEqual(client.command_cooldown, 0.0)
+            self.assertEqual(client.big_gift_threshold, 1)
+
+            # TouchPortal normally supplies strings; both representations must
+            # preserve an explicit zero rather than treating it as missing.
+            plugin_main.handleSettings([{
+                "Chat Command Cooldown (sec)": "0",
+                "Big Gift Diamond Threshold": "0",
+            }])
+            self.assertEqual(client.command_cooldown, 0.0)
+            self.assertEqual(client.big_gift_threshold, 1)
+
+            plugin_main.handleSettings([{
+                "Chat Command Cooldown (sec)": "not-a-number",
+                "Big Gift Diamond Threshold": "not-a-number",
+            }])
+            self.assertEqual(client.command_cooldown, 0.0)
+            self.assertEqual(client.big_gift_threshold, 1)
+
+            plugin_main.handleSettings([{
+                "Chat Command Cooldown (sec)": "",
+                "Big Gift Diamond Threshold": "",
+            }])
+            self.assertEqual(client.command_cooldown, 3.0)
+            self.assertEqual(client.big_gift_threshold, 100)
+
+    def test_free_redemption_can_cancel_without_loyalty_row(self):
+        client = make_client(self)
+        # Legacy databases could contain zero-cost rewards even though the
+        # current dashboard clamps new rewards to a minimum cost of one.
+        with client.db._transaction(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO loyalty_rewards (reward_id, title, cost) VALUES ('free', 'Free', 0)"
+            )
+        client.add_loyalty_points("viewer", 0)
+        redemption = client.redeem_reward("viewer", "viewer", "Free")
+        with client.db._transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM loyalty_points WHERE user_key = 'viewer'")
+
+        self.assertTrue(client.resolve_redemption(redemption["id"], "cancelled"))
+        self.assertEqual(client.db.list_redemptions()[0]["status"], "cancelled")
+
     def test_clear_redemptions_refunds_pending_but_not_completed(self):
         client = make_client(self)
         client.save_reward({"id": "song", "title": "Song", "cost": 100})
@@ -718,6 +840,22 @@ class TestWebRegressions(RegressionTestCase):
         self.assertFalse(response["ok"])
         self.assertEqual(self.client.db.list_redemptions()[0]["status"], "pending")
         self.assertEqual(self.client.db.get_user_points("viewer")["points"], 0)
+
+    def test_resolve_refund_conflict_is_409_and_rolls_back(self):
+        self.client.save_reward({"id": "song", "title": "Song", "cost": 100})
+        self.client.add_loyalty_points("viewer", 100)
+        redemption = self.client.redeem_reward("viewer", "viewer", "Song")
+        with self.client.db._transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM loyalty_points WHERE user_key = 'viewer'")
+
+        status, response = self.post("/api/rewards", {
+            "action": "resolve", "id": redemption["id"], "status": "cancelled",
+        })
+
+        self.assertEqual(status, 409)
+        self.assertFalse(response["ok"])
+        self.assertIn("loyalty", response["error"].lower())
+        self.assertEqual(self.client.db.list_redemptions()[0]["status"], "pending")
 
     def test_clear_redemptions_refund_conflict_is_409_and_rolls_back(self):
         self.client.save_reward({"id": "song", "title": "Song", "cost": 100})

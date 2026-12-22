@@ -1,0 +1,196 @@
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import MagicMock, patch
+
+# Importing main creates its module-level client. Keep that client away from the
+# user's real database regardless of test discovery order.
+_TEST_ROOT = tempfile.TemporaryDirectory(prefix="tiktok-auth-tests-")
+os.environ["TIKTOK_LIVE_DB_PATH"] = os.path.join(_TEST_ROOT.name, "global.db")
+
+import main as plugin_main
+import web_server
+
+
+class TestAuthSecurity(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="tiktok-auth-server-")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.tp_patch = patch.object(plugin_main, "TPClient", MagicMock())
+        self.tp_patch.start()
+        self.addCleanup(self.tp_patch.stop)
+        self.client = plugin_main.TikTok_Client(
+            db_path=os.path.join(self.tmpdir.name, "stream.db")
+        )
+        self.addCleanup(self.client.stop_TikTok_Thread)
+
+    def start_secure_server(self, max_failures=3, window_seconds=60):
+        with patch.object(web_server, "AUTH_MAX_FAILURES", max_failures), patch.object(
+            web_server, "AUTH_WINDOW_SECONDS", window_seconds
+        ):
+            server, store = web_server.start_web_server(
+                "127.0.0.1", 0, self.client, auth_token="secret"
+            )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.stop_server, server, store, thread)
+        return server.server_address[1]
+
+    @staticmethod
+    def stop_server(server, store, thread):
+        if store.on_state_update in plugin_main.STATE_OBSERVERS:
+            plugin_main.STATE_OBSERVERS.remove(store.on_state_update)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    def request(self, port, method, path, token=None, payload=None):
+        headers = {}
+        data = None
+        if token is not None:
+            headers["X-API-Token"] = token
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=data,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read()), response.headers
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read() or b"{}"), error.headers
+
+    def test_token_comparison_uses_constant_time_primitive(self):
+        with patch.object(
+            web_server.hmac,
+            "compare_digest",
+            wraps=web_server.hmac.compare_digest,
+        ) as compare:
+            self.assertTrue(web_server._tokens_equal("secret", "secret"))
+            self.assertFalse(web_server._tokens_equal("secret", "wrong"))
+            self.assertTrue(web_server._tokens_equal("sécret", "sécret"))
+        self.assertEqual(compare.call_count, 3)
+
+    def test_rate_limiter_expires_resets_and_isolates_clients(self):
+        now = [0.0]
+        limiter = web_server.AuthRateLimiter(
+            max_failures=2,
+            window_seconds=10,
+            clock=lambda: now[0],
+        )
+
+        self.assertEqual(limiter.record_failure("first"), 0.0)
+        self.assertGreater(limiter.record_failure("first"), 0.0)
+        self.assertGreater(limiter.retry_after("first"), 0.0)
+        self.assertEqual(limiter.retry_after("second"), 0.0)
+
+        limiter.reset("first")
+        self.assertEqual(limiter.retry_after("first"), 0.0)
+        limiter.record_failure("first")
+        limiter.record_failure("first")
+        now[0] = 11.0
+        self.assertEqual(limiter.retry_after("first"), 0.0)
+        self.assertEqual(limiter.record_failure("first"), 0.0)
+
+    def test_wrong_tokens_are_limited_across_auth_and_protected_routes(self):
+        port = self.start_secure_server(max_failures=3, window_seconds=60)
+
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-1"}
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(port, "GET", "/api/status", token="wrong-2")
+        self.assertEqual(status, 401)
+        status, response, headers = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-3"}
+        )
+        self.assertEqual(status, 429)
+        self.assertFalse(response["ok"])
+        self.assertTrue(1 <= int(headers["Retry-After"]) <= 60)
+
+        # Reaching the limit blocks every protected route, even with the correct
+        # token, until the window expires.
+        status, _, _ = self.request(port, "GET", "/api/status", token="secret")
+        self.assertEqual(status, 429)
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "secret"}
+        )
+        self.assertEqual(status, 429)
+
+    def test_missing_tokens_do_not_consume_failure_budget(self):
+        port = self.start_secure_server(max_failures=2, window_seconds=60)
+
+        for _ in range(3):
+            status, _, _ = self.request(port, "GET", "/api/status")
+            self.assertEqual(status, 401)
+
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong"}
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(port, "GET", "/api/status")
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-again"}
+        )
+        self.assertEqual(status, 429)
+
+    def test_blank_tokens_are_free_but_explicit_invalid_values_count(self):
+        port = self.start_secure_server(max_failures=2, window_seconds=60)
+
+        for payload in ({}, {"token": ""}, {"token": "   "}, {"token": None}):
+            with self.subTest(payload=payload):
+                status, _, _ = self.request(port, "POST", "/api/auth", payload=payload)
+                self.assertEqual(status, 401)
+
+        # Zero is an explicitly supplied, invalid credential rather than a
+        # missing token; Python truthiness must not give it a free pass.
+        status, _, _ = self.request(port, "POST", "/api/auth", payload={"token": 0})
+        self.assertEqual(status, 401)
+        status, _, headers = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-after-zero"}
+        )
+        self.assertEqual(status, 429)
+        self.assertTrue(int(headers["Retry-After"]) >= 1)
+
+    def test_successful_auth_resets_failure_budget(self):
+        port = self.start_secure_server(max_failures=2, window_seconds=60)
+
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong"}
+        )
+        self.assertEqual(status, 401)
+        status, response, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "secret"}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(response["ok"])
+
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-after-reset"}
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "secret"}
+        )
+        self.assertEqual(status, 200)
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-final-1"}
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            port, "POST", "/api/auth", payload={"token": "wrong-final-2"}
+        )
+        self.assertEqual(status, 429)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -56,6 +56,21 @@ Connect to a TikTok Live Stream & Receive Events and Full Chat Details
 - **`.github/workflows/pages.yml`:** Python ile `scripts/generate_web_data.py` çalıştırıp `docs/` arayüzünü GitHub Pages'e yayınlar.
 - **`.github/workflows/build.yml`:** Windows, macOS ve Linux için `.tpp` eklenti paketlerini derler.
 
+### Dashboard Rate Limit & Reverse Proxy
+Dashboard auth, explicit olarak hatalı ve boş olmayan kimlik bilgilerini IP başına **15 dakikada 5 deneme** ile sınırlar; boş/eksik token deneme bütçesi tüketmez. Süresi dolan IP kayıtları sonraki limiter aktivitesinde temizlenir.
+
+`X-Forwarded-For` varsayılan olarak yok sayılır. Yalnızca gerçek reverse proxy'leriniz varsa bunların IP/CIDR'lerini açıkça yapılandırın:
+
+```bash
+# Ortam değişkeni: virgülle ayrılmış IP veya CIDR listesi
+TIKTOK_DASHBOARD_TRUSTED_PROXIES="10.0.0.0/8,192.168.1.10" python3 web_server.py --port 8080
+
+# Eşdeğer CLI kullanımı; her proxy için parametreyi tekrarlayabilirsiniz
+python3 web_server.py --port 8080 --trusted-proxy 10.0.0.0/8 --trusted-proxy 192.168.1.10
+```
+
+Proxy, kendisine gelen isteğin **hemen öncesindeki client IP'sini `X-Forwarded-For` zincirinin sağına eklemelidir**. Uygulama zinciri sağdan sola kontrollü biçimde yürür; doğrudan gelen ve güvenilmeyen peer'lerin header ile limiter kimliğini değiştirmesine izin vermez. `0.0.0.0/0` gibi bütün interneti güvenmek yerine yalnızca proxy IP'lerini listeleyin. Geçersiz IP/CIDR yapılandırması sunucunun başlamasını hata vererek durdurur. `::ffff:127.0.0.1/128` gibi IPv4-mapped IPv6 girdileri eşdeğer IPv4 adres/CIDR'ına normalize edilir; native IPv6 ağları değiştirilmez.
+
 ## Development & Testing
 ```bash
 pip install -r requirements.txt
@@ -66,3 +81,19 @@ python3 scripts/generate_web_data.py
 python3 web_server.py --port 8080
 python3 build.py
 ```
+
+Optional isolated compatibility checks (test dependencies are not added to the plugin):
+
+```bash
+# Real TikTokLive 7 protobuf objects and a no-network mock client lifecycle.
+# Production remains pinned to TikTokLive 5.0.8; this is not a live migration test.
+python3 -m pip install --target /tmp/tiktok-v7-packages TikTokLive==7.0.1
+TIKTOK_V7_TEST_PATH=/tmp/tiktok-v7-packages python3 -m unittest -v tests.test_tiktok_v7_compat
+
+# Actual dashboard/overlay HTML and JS in real Chromium, with local HTTP/SSE mocks.
+# Requires Node.js 22.17+; this does not launch or certify an OBS process.
+npm install --prefix /tmp/tiktok-chromium playwright-core@1.66.1 @sparticuz/chromium@158.0.1
+TIKTOK_CHROMIUM_PATH=/tmp/tiktok-chromium/node_modules python3 -m unittest -v tests.test_chromium_regressions
+```
+
+Production remains on TikTokLive 5.0.8 / pyee 11.0.0. TikTokLive 7.0.1 requires pyee 13.0.1, while TouchPortal-API 1.7.10 still imports `ExecutorEventEmitter` from the pyee root export removed in pyee 13. TikTokLive 6.5.3 accepts pyee 11 but removes `TikTokLive.types`, so it is not a drop-in upgrade either. The v7 probe must not be treated as full plugin v7 certification. Browser tests use a temporary SQLite database and never require the real `data/stream_data.db`.

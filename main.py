@@ -58,7 +58,17 @@ from TikTokLive.types.events import (
 from TPPEntry import PLUGIN_ID, PLUGIN_NAME, TP_PLUGIN_INFO, __version__
 from obs_client import OBSWebSocketClient
 from storage import StreamDatabase
-from tiktok_compat import normalize_comment, normalize_follow, normalize_gift, normalize_like
+from tiktok_compat import (
+    normalize_comment,
+    normalize_follow,
+    normalize_gift,
+    normalize_join,
+    normalize_like,
+    normalize_mic_battle_start,
+    normalize_mic_battle_update,
+    normalize_share,
+    normalize_viewer_update,
+)
 from update_check import GITHUB_PLUGIN_NAME, GITHUB_USER_NAME, plugin_update_check
 
 # When this file is executed as a script, web_server.py must not import a
@@ -1862,18 +1872,22 @@ class TikTok_Client:
 
     async def on_share(self, event: ShareEvent) -> None:
         """When a user shares the stream."""
+        event = normalize_share(event)
         user_id = getattr(getattr(event, "user", None), "user_id", "?")
         g_log.debug(f"{user_id} shared the stream!")
-        await self.update_states_from_events(event, "Share")
+        event_type = "MoreShare" if event.amount is not None else "Share"
+        await self.update_states_from_events(event, event_type)
 
     async def on_more_share(self, event: MoreShareEvent) -> None:
         """When a user shares the stream with more than 5/10 people."""
+        event = normalize_share(event)
         user_id = getattr(getattr(event, "user", None), "user_id", "?")
         g_log.debug(f"{user_id} shared the stream to {event.amount}+ people!")
         await self.update_states_from_events(event, "MoreShare")
 
     async def on_join(self, event: JoinEvent) -> None:
         """When a user joins the room."""
+        event = normalize_join(event)
         user_id = getattr(getattr(event, "user", None), "user_id", "?")
         g_log.debug(f"{user_id} joined the stream!")
         await self.update_states_from_events(event, "Join")
@@ -1926,16 +1940,19 @@ class TikTok_Client:
 
     async def on_mic_battle_start(self, event: MicBattleStartEvent) -> None:
         """When a mic battle starts."""
+        event = normalize_mic_battle_start(event)
         g_log.debug("Mic battle started")
         await self.update_states_from_events(event, "MicBattleStart")
 
     async def on_mic_battle_update(self, event: MicBattleUpdateEvent) -> None:
         """When mic battle scores update."""
+        event = normalize_mic_battle_update(event)
         g_log.debug(f"Mic battle update: status={getattr(event, 'battle_status', '')}")
         await self.update_states_from_events(event, "MicBattleUpdate")
 
     async def on_viewercountUpdate(self, event: ViewerUpdateEvent) -> None:
         """Called when the viewer count changes."""
+        event = normalize_viewer_update(event)
         vc = getattr(event, "viewer_count", 0) or 0
         self._record_analytics_point(int(vc))
         _safe_update_state(f"{PLUGIN_ID}.state.viewer_count", vc)

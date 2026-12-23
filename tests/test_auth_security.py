@@ -28,12 +28,15 @@ class TestAuthSecurity(unittest.TestCase):
         )
         self.addCleanup(self.client.stop_TikTok_Thread)
 
-    def start_secure_server(self, max_failures=3, window_seconds=60):
+    def start_secure_server(self, max_failures=3, window_seconds=60, trusted_proxies=None):
+        options = {}
+        if trusted_proxies is not None:
+            options["trusted_proxies"] = trusted_proxies
         with patch.object(web_server, "AUTH_MAX_FAILURES", max_failures), patch.object(
             web_server, "AUTH_WINDOW_SECONDS", window_seconds
-        ):
+        ), patch.dict(os.environ, {"TIKTOK_DASHBOARD_TRUSTED_PROXIES": ""}):
             server, store = web_server.start_web_server(
-                "127.0.0.1", 0, self.client, auth_token="secret"
+                "127.0.0.1", 0, self.client, auth_token="secret", **options
             )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -48,11 +51,13 @@ class TestAuthSecurity(unittest.TestCase):
         server.server_close()
         thread.join(timeout=2)
 
-    def request(self, port, method, path, token=None, payload=None):
+    def request(self, port, method, path, token=None, payload=None, forwarded_for=None):
         headers = {}
         data = None
         if token is not None:
             headers["X-API-Token"] = token
+        if forwarded_for is not None:
+            headers["X-Forwarded-For"] = forwarded_for
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -99,6 +104,126 @@ class TestAuthSecurity(unittest.TestCase):
         now[0] = 11.0
         self.assertEqual(limiter.retry_after("first"), 0.0)
         self.assertEqual(limiter.record_failure("first"), 0.0)
+
+    def test_rate_limiter_prunes_stale_clients_on_subsequent_activity(self):
+        now = [0.0]
+        limiter = web_server.AuthRateLimiter(
+            max_failures=2,
+            window_seconds=10,
+            clock=lambda: now[0],
+        )
+        limiter.record_failure("stale-client")
+        limiter.record_failure("also-stale")
+        self.assertEqual(len(limiter._failures), 2)
+
+        now[0] = 11.0
+        limiter.record_failure("fresh-client")
+        self.assertNotIn("stale-client", limiter._failures)
+        self.assertNotIn("also-stale", limiter._failures)
+        self.assertIn("fresh-client", limiter._failures)
+
+    def test_forwarded_client_resolution_is_opt_in_and_spoof_resistant(self):
+        trusted = web_server.parse_trusted_proxies(["127.0.0.1", "10.0.0.0/8"])
+
+        # A direct untrusted client cannot choose its limiter key with a header.
+        self.assertEqual(
+            web_server._resolve_client_ip("203.0.113.10", "198.51.100.8", trusted),
+            "203.0.113.10",
+        )
+        self.assertEqual(
+            web_server._resolve_client_ip("127.0.0.1", "198.51.100.8", trusted),
+            "198.51.100.8",
+        )
+        # Walk from the trusted proxy towards the client. The closest
+        # untrusted hop wins; spoofed values farther left are ignored.
+        self.assertEqual(
+            web_server._resolve_client_ip(
+                "127.0.0.1",
+                "192.0.2.200, 198.51.100.8, 10.0.0.2",
+                trusted,
+            ),
+            "198.51.100.8",
+        )
+        # Malformed or entirely trusted chains fail closed to the peer key.
+        self.assertEqual(
+            web_server._resolve_client_ip("127.0.0.1", "not-an-ip", trusted),
+            "127.0.0.1",
+        )
+        self.assertEqual(
+            web_server._resolve_client_ip("127.0.0.1", "10.0.0.2", trusted),
+            "127.0.0.1",
+        )
+        with self.assertRaises(ValueError):
+            web_server.parse_trusted_proxies(["not-a-network"])
+
+    def test_ipv4_mapped_proxy_networks_match_normalized_addresses(self):
+        single = web_server.parse_trusted_proxies(["::ffff:127.0.0.1/128"])
+        self.assertEqual(
+            web_server._resolve_client_ip(
+                "::ffff:127.0.0.1",
+                "198.51.100.8",
+                single,
+            ),
+            "198.51.100.8",
+        )
+        self.assertEqual((single[0].version, single[0].prefixlen), (4, 32))
+
+        subnet = web_server.parse_trusted_proxies(["::ffff:10.0.0.0/104"])
+        self.assertEqual((subnet[0].version, subnet[0].prefixlen), (4, 8))
+        self.assertEqual(
+            web_server._resolve_client_ip(
+                "::ffff:10.1.2.3",
+                "198.51.100.9",
+                subnet,
+            ),
+            "198.51.100.9",
+        )
+
+        native = web_server.parse_trusted_proxies(["2001:db8::/32"])
+        self.assertEqual((native[0].version, native[0].prefixlen), (6, 32))
+
+    def test_forwarded_clients_have_independent_http_budgets_only_when_trusted(self):
+        untrusted_port = self.start_secure_server(max_failures=2, window_seconds=60)
+        status, _, _ = self.request(
+            untrusted_port,
+            "POST",
+            "/api/auth",
+            payload={"token": "wrong-a"},
+            forwarded_for="198.51.100.1",
+        )
+        self.assertEqual(status, 401)
+        status, _, _ = self.request(
+            untrusted_port,
+            "POST",
+            "/api/auth",
+            payload={"token": "wrong-b"},
+            forwarded_for="198.51.100.2",
+        )
+        self.assertEqual(status, 429)
+
+        trusted_port = self.start_secure_server(
+            max_failures=2,
+            window_seconds=60,
+            trusted_proxies=["127.0.0.1"],
+        )
+        for token in ("wrong-a1", "wrong-a2"):
+            status, _, _ = self.request(
+                trusted_port,
+                "POST",
+                "/api/auth",
+                payload={"token": token},
+                forwarded_for="198.51.100.1",
+            )
+        self.assertEqual(status, 429)
+        status, response, _ = self.request(
+            trusted_port,
+            "POST",
+            "/api/auth",
+            payload={"token": "secret"},
+            forwarded_for="198.51.100.2",
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(response["ok"])
 
     def test_wrong_tokens_are_limited_across_auth_and_protected_routes(self):
         port = self.start_secure_server(max_failures=3, window_seconds=60)

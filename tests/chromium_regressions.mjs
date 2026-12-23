@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+// Optional test-only dependencies; nothing here is a plugin/runtime dependency.
+const modulesPath = process.env.TIKTOK_CHROMIUM_PATH;
+const snapshotPath = process.env.TIKTOK_BROWSER_SNAPSHOT;
+if (!modulesPath || !snapshotPath) {
+  throw new Error("TIKTOK_CHROMIUM_PATH and TIKTOK_BROWSER_SNAPSHOT are required");
+}
+const require = createRequire(import.meta.url);
+const moduleUrl = (...parts) => pathToFileURL(path.join(modulesPath, ...parts)).href;
+const { chromium: pw } = require(path.join(modulesPath, "playwright-core"));
+const { default: Chromium } = await import(moduleUrl("@sparticuz", "chromium", "build", "index.js"));
+const { inflate } = await import(moduleUrl("@sparticuz", "chromium", "build", "lambdafs.js"));
+const { setupLambdaEnvironment } = await import(moduleUrl("@sparticuz", "chromium", "build", "helper.js"));
+
+// The package only auto-extracts these libraries on Amazon Linux. Explicitly
+// inflating them also lets the optional test run on minimal Debian containers.
+await inflate(path.join(modulesPath, "@sparticuz", "chromium", "bin", "al2023.tar.br"));
+setupLambdaEnvironment(path.join(tmpdir(), "al2023", "lib"));
+
+const root = fileURLToPath(new URL("../docs", import.meta.url));
+const snapshot = JSON.parse(await fs.readFile(snapshotPath, "utf8"));
+const types = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+};
+const streams = new Set();
+const eventRequests = [];
+let rejectGood = false;
+let holdOld = false;
+let holdOldStatus = false;
+let oldGateOpen = false;
+let releaseOldGate;
+const oldGate = new Promise((resolve) => { releaseOldGate = resolve; });
+const releaseOld = () => { oldGateOpen = true; releaseOldGate(); };
+const waitForOldGate = () => oldGateOpen ? Promise.resolve() : oldGate;
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://browser.test");
+  const token = req.headers["x-api-token"] || "";
+  const send = (status, body, headers = {}) => {
+    if (res.destroyed) return;
+    res.writeHead(status, { "Content-Type": "application/json", ...headers });
+    res.end(typeof body === "string" ? body : JSON.stringify(body));
+  };
+  if (url.pathname === "/api/health") {
+    return send(200, { ok: true, authRequired: true });
+  }
+  if (url.pathname === "/api/auth" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const valid = JSON.parse(body).token === "good-token";
+    return send(valid ? 200 : 401, valid ? { ok: true } : { error: "invalid" });
+  }
+  if (url.pathname === "/api/events") {
+    eventRequests.push(token);
+    if (token === "old-token" && holdOld) await waitForOldGate();
+    if (token !== "good-token" || rejectGood) {
+      return send(401, { error: "unauthorized" });
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    res.write(`data: ${JSON.stringify({ type: "snapshot", snapshot })}\n\n`);
+    streams.add(res);
+    req.on("close", () => streams.delete(res));
+    return;
+  }
+  if (url.pathname === "/api/status") {
+    if (token === "old-token" && holdOldStatus) {
+      await waitForOldGate();
+      return send(401, { error: "revoked while request was pending" });
+    }
+    // The first old-token status represents the token before revocation. A
+    // later pending request receives 401 after the user has logged in again.
+    if (token === "old-token" && !holdOldStatus) return send(200, snapshot);
+    if (token !== "good-token" || rejectGood) {
+      return send(401, { error: "unauthorized" });
+    }
+    return send(200, snapshot);
+  }
+  if (url.pathname === "/api/catalog") return send(404, { error: "not used" });
+  if (!url.pathname.startsWith("/api/")) {
+    try {
+      const relativePath = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
+      const filePath = path.resolve(root, relativePath);
+      if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+        return send(403, { error: "forbidden" });
+      }
+      const data = await fs.readFile(filePath);
+      res.writeHead(200, { "Content-Type": types[path.extname(filePath)] || "application/octet-stream" });
+      return res.end(data);
+    } catch {
+      return send(404, { error: "not found" });
+    }
+  }
+  return send(404, { error: "not used" });
+});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const base = `http://127.0.0.1:${server.address().port}`;
+const browser = await pw.launch({
+  args: Chromium.args,
+  executablePath: await Chromium.executablePath(),
+  headless: Chromium.headless,
+});
+const errors = [];
+const push = (data) => {
+  for (const res of streams) res.write(`data: ${JSON.stringify(data)}\n\n`);
+};
+const waitForCondition = async (predicate, label) => {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+};
+
+try {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.on("pageerror", (error) => errors.push(String(error)));
+  const streamUrls = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/api/events")) streamUrls.push(request.url());
+  });
+  await page.goto(base + "/index.html");
+  await page.locator("#authBanner:not(.hidden)").waitFor();
+  await page.waitForTimeout(250);
+  assert.equal(streamUrls.length, 0, "auth-required dashboard must not open anonymous SSE");
+
+  await page.locator("#apiTokenInput").fill("bad-token");
+  await page.locator("#authForm button").click();
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => localStorage.getItem("tiktoklive_api_token")), null);
+  assert.equal(streamUrls.length, 0);
+
+  await page.locator("#apiTokenInput").fill("good-token");
+  await page.locator("#authForm button").click();
+  await page.waitForFunction(() => localStorage.getItem("tiktoklive_api_token") === "good-token");
+  await waitForCondition(
+    () => streamUrls.length === 1 && streams.size === 1,
+    "dashboard authenticated SSE",
+  );
+  assert.equal(streamUrls.length, 1);
+  assert.equal(await page.locator("#metricViewers").textContent(), "0");
+  console.log("PASS real Chromium auth form, storage, anonymous-SSE guard, authenticated stream");
+
+  // Load the actual overlay document used as an OBS browser source. Only its
+  // HTTP/SSE transport is mocked; HTML, CSS and JavaScript are the real files.
+  assert.equal(streams.size, 1);
+  const overlay = await context.newPage();
+  overlay.on("pageerror", (error) => errors.push(String(error)));
+  await overlay.goto(base + "/overlay.html");
+  // The HTML starts at zero, so waiting for that text does not prove that the
+  // overlay's status request and SSE connection completed. Wait for the server
+  // to register the second authenticated stream before publishing frames.
+  await waitForCondition(() => streams.size === 2, "overlay authenticated SSE");
+  assert.equal(await overlay.evaluate(() => localStorage.getItem("tiktoklive_api_token")), "good-token");
+  const changed = { ...snapshot, metrics: { ...snapshot.metrics, viewers: "11" } };
+  push({ type: "snapshot", snapshot: changed });
+  await overlay.waitForFunction(() => document.getElementById("ovViewers").textContent === "11");
+  const restarted = {
+    ...snapshot,
+    instanceId: "new-process",
+    metrics: { ...snapshot.metrics, viewers: "22" },
+  };
+  push({ type: "snapshot", snapshot: restarted });
+  await overlay.waitForFunction(() => document.getElementById("ovViewers").textContent === "22");
+  push({ type: "snapshot", snapshot: changed });
+  await overlay.waitForTimeout(250);
+  assert.equal(
+    await overlay.locator("#ovViewers").textContent(),
+    "22",
+    "retired instance snapshot must be ignored",
+  );
+  console.log("PASS real Chromium OBS overlay document, token propagation, restart retired-instance guard");
+  await overlay.close();
+  await waitForCondition(() => streams.size === 1, "overlay SSE close");
+  assert.equal(streams.size, 1);
+
+  rejectGood = true;
+  push({ type: "state" });
+  await page.waitForFunction(() => localStorage.getItem("tiktoklive_api_token") === null);
+  await page.locator("#authBanner:not(.hidden)").waitFor();
+  await waitForCondition(() => streams.size === 0, "SSE close after background 401");
+  assert.equal(streams.size, 0, "background 401 must close the authenticated stream");
+  rejectGood = false;
+  console.log("PASS real Chromium background 401 clears token and closes SSE");
+
+  // Start with an old token, then hold a later status request and the old SSE.
+  // After a successful new login, release the old 401. It must not erase the
+  // newly verified token or close the replacement stream.
+  holdOld = true;
+  holdOldStatus = false;
+  const lateContext = await browser.newContext();
+  await lateContext.addInitScript(() => {
+    try { localStorage.setItem("tiktoklive_api_token", "old-token"); } catch { /* about:blank */ }
+  });
+  const latePage = await lateContext.newPage();
+  latePage.on("pageerror", (error) => errors.push(String(error)));
+  const oldStatus = latePage.waitForRequest((request) => (
+    request.url().endsWith("/api/status") && request.headers()["x-api-token"] === "old-token"
+  ));
+  const oldStream = latePage.waitForRequest((request) => (
+    request.url().endsWith("/api/events") && request.headers()["x-api-token"] === "old-token"
+  ));
+  await latePage.goto(base + "/index.html");
+  await Promise.all([oldStatus, oldStream]);
+
+  holdOldStatus = true;
+  const pendingOldStatus = latePage.waitForRequest((request) => (
+    request.url().endsWith("/api/status") && request.headers()["x-api-token"] === "old-token"
+  ));
+  await latePage.evaluate(() => {
+    window.pendingOldStatus = fetch("/api/status").then((response) => response.status);
+  });
+  await pendingOldStatus;
+  await latePage.locator("#apiTokenInput").fill("good-token");
+  const goodStream = latePage.waitForRequest((request) => (
+    request.url().endsWith("/api/events") && request.headers()["x-api-token"] === "good-token"
+  ));
+  await latePage.locator("#authForm button").click();
+  await latePage.waitForFunction(() => localStorage.getItem("tiktoklive_api_token") === "good-token");
+  await goodStream;
+  releaseOld();
+  await latePage.waitForTimeout(350);
+  assert.equal(
+    await latePage.evaluate(() => localStorage.getItem("tiktoklive_api_token")),
+    "good-token",
+    "late old 401 erased new token",
+  );
+  assert.equal(
+    await latePage.locator("#authBanner").evaluate((element) => element.classList.contains("hidden")),
+    true,
+  );
+  assert.equal(eventRequests.filter((token) => token === "good-token").length >= 1, true);
+  console.log("PASS real Chromium late old-request 401 preserves newly verified token");
+
+  console.log("Chromium version", browser.version());
+  assert.deepEqual(errors, []);
+} finally {
+  releaseOld();
+  rejectGood = false;
+  for (const res of streams) res.end();
+  await browser.close();
+  await new Promise((resolve) => server.close(resolve));
+}

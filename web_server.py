@@ -5,10 +5,13 @@ TikTok_Client from main.py. Designed to work standalone (without TouchPortal
 Desktop running) or alongside TouchPortal.
 """
 
+from __future__ import annotations
+
 import asyncio
 import csv
 import hmac
 import io
+import ipaddress
 import json
 import math
 import mimetypes
@@ -25,13 +28,29 @@ from argparse import ArgumentParser
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.parse import unquote, urlparse
 
-import main as plugin_main
 from TPPEntry import PLUGIN_ID
 from scripts.generate_web_data import build_catalog
 from storage import LoyaltyAccountMissingError
+
+
+def _load_plugin_main():
+    """Keep a real import for PyInstaller, but call it only when needed."""
+    import main as plugin_module
+
+    return plugin_module
+
+
+class _LazyPluginMain:
+    """Defer plugin initialization without caching replaceable module globals."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_load_plugin_main(), name)
+
+
+plugin_main = _LazyPluginMain()
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -61,6 +80,86 @@ def _tokens_equal(provided: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+_IPV4_MAPPED_BLOCK = ipaddress.ip_network("::ffff:0:0/96")
+
+
+def _normalize_proxy_network(network):
+    """Apply the same IPv4-mapped normalization to networks and addresses."""
+    if network.version == 6 and network.subnet_of(_IPV4_MAPPED_BLOCK):
+        mapped = network.network_address.ipv4_mapped
+        if mapped is not None:
+            return ipaddress.ip_network(f"{mapped}/{network.prefixlen - 96}")
+    return network
+
+
+def parse_trusted_proxies(entries: Optional[Iterable[str]]) -> tuple:
+    """Parse explicit proxy IPs/CIDRs; invalid configuration fails startup."""
+    if entries is None:
+        return ()
+    if isinstance(entries, str):
+        entries = (entries,)
+    networks = []
+    for entry in entries:
+        for value in str(entry).split(","):
+            value = value.strip()
+            if not value:
+                continue
+            try:
+                network = ipaddress.ip_network(value, strict=True)
+                networks.append(_normalize_proxy_network(network))
+            except ValueError as exc:
+                raise ValueError(f"Invalid trusted proxy IP/CIDR: {value!r}") from exc
+    return tuple(networks)
+
+
+def _parse_ip(value: Optional[str]):
+    if not value or not value.strip():
+        return None
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    # Treat IPv4-mapped IPv6 peers and forwarded addresses consistently.
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def _is_trusted_proxy(address, networks: tuple) -> bool:
+    return any(
+        address.version == network.version and address in network
+        for network in networks
+    )
+
+
+def _resolve_client_ip(
+    peer: str,
+    forwarded_for: Optional[str],
+    trusted_proxies: tuple,
+) -> str:
+    """Resolve a limiter key without trusting spoofable forwarding headers.
+
+    Forwarding headers are considered only when the socket peer is explicitly
+    trusted. The chain is walked right-to-left and the closest untrusted hop is
+    used. Invalid or entirely trusted chains fail closed to the socket peer.
+    """
+    peer_ip = _parse_ip(peer)
+    if peer_ip is None:
+        return str(peer)
+    peer_key = str(peer_ip)
+    if not _is_trusted_proxy(peer_ip, trusted_proxies) or not forwarded_for:
+        return peer_key
+
+    hops = []
+    for value in forwarded_for.split(","):
+        address = _parse_ip(value)
+        if address is None:
+            return peer_key
+        hops.append(address)
+    for address in reversed(hops):
+        if not _is_trusted_proxy(address, trusted_proxies):
+            return str(address)
+    return peer_key
+
+
 class AuthRateLimiter:
     """Thread-safe sliding-window budget for explicit auth failures."""
 
@@ -76,6 +175,7 @@ class AuthRateLimiter:
         self.window_seconds = float(window_seconds)
         self._clock = clock or time.monotonic
         self._failures: Dict[str, deque] = {}
+        self._last_prune = self._clock()
         self._lock = threading.Lock()
 
     def _prune_locked(self, key: str, now: float) -> Optional[deque]:
@@ -90,10 +190,19 @@ class AuthRateLimiter:
             return None
         return failures
 
+    def _prune_all_expired_locked(self, now: float) -> None:
+        # Avoid a background thread and bound full scans to once per window.
+        if now - self._last_prune < self.window_seconds:
+            return
+        for key in list(self._failures):
+            self._prune_locked(key, now)
+        self._last_prune = now
+
     def retry_after(self, key: str) -> float:
         """Return seconds until this client can try again, or zero."""
         with self._lock:
             now = self._clock()
+            self._prune_all_expired_locked(now)
             failures = self._prune_locked(key, now)
             if failures is None or len(failures) < self.max_failures:
                 return 0.0
@@ -103,6 +212,7 @@ class AuthRateLimiter:
         """Record an explicit bad credential and return any new lockout delay."""
         with self._lock:
             now = self._clock()
+            self._prune_all_expired_locked(now)
             failures = self._prune_locked(key, now)
             if failures is None:
                 failures = deque()
@@ -541,9 +651,17 @@ def _load_catalog_safe(docs_dir: str) -> Dict[str, Any]:
     return {"plugin": {}, "settings": [], "categories": [], "stats": {}}
 
 
-def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: str = ""):
+def create_handler(
+    store: DashboardStore,
+    docs_dir: str = DOCS_DIR,
+    auth_token: str = "",
+    trusted_proxies: Optional[Iterable[str]] = None,
+):
     catalog_cache = _load_catalog_safe(docs_dir)
     expected_token = (auth_token or os.environ.get("TIKTOK_DASHBOARD_TOKEN", "")).strip()
+    if trusted_proxies is None:
+        trusted_proxies = os.environ.get("TIKTOK_DASHBOARD_TRUSTED_PROXIES", "")
+    trusted_proxy_networks = parse_trusted_proxies(trusted_proxies)
     auth_limiter = AuthRateLimiter(
         max_failures=AUTH_MAX_FAILURES,
         window_seconds=AUTH_WINDOW_SECONDS,
@@ -600,9 +718,13 @@ def create_handler(store: DashboardStore, docs_dir: str = DOCS_DIR, auth_token: 
         ) -> bool:
             if not expected_token:
                 return True
-            # Do not trust spoofable forwarding headers. Deployments behind a
-            # trusted proxy should enforce their own per-client limits there.
-            client_key = str(self.client_address[0])
+            # Forwarded headers are opt-in and accepted only from explicitly
+            # trusted socket peers; direct clients cannot spoof their budget.
+            client_key = _resolve_client_ip(
+                str(self.client_address[0]),
+                self.headers.get("X-Forwarded-For"),
+                trusted_proxy_networks,
+            )
             retry_after = auth_limiter.retry_after(client_key)
             if retry_after > 0:
                 self._send_auth_error("Too many failed authentication attempts", retry_after)
@@ -1262,13 +1384,18 @@ def start_web_server(
     port: int = 8080,
     client: Optional[plugin_main.TikTok_Client] = None,
     auth_token: str = "",
+    trusted_proxies: Optional[Iterable[str]] = None,
 ) -> tuple[ThreadingHTTPServer, DashboardStore]:
     target_client = client or plugin_main.tk
     store = DashboardStore(target_client)
     if store.on_state_update not in plugin_main.STATE_OBSERVERS:
         plugin_main.STATE_OBSERVERS.append(store.on_state_update)
 
-    handler_cls = create_handler(store, auth_token=auth_token)
+    handler_cls = create_handler(
+        store,
+        auth_token=auth_token,
+        trusted_proxies=trusted_proxies,
+    )
     ThreadingHTTPServer.allow_reuse_address = True
     server = DashboardHTTPServer((host, port), handler_cls, store)
     return server, store
@@ -1285,9 +1412,21 @@ def main() -> int:
     )
     parser.add_argument("--username", default="", help="Optional TikTok username to auto-connect.")
     parser.add_argument("--auth-token", default="", help="Optional API token protecting POST/backup endpoints.")
+    parser.add_argument(
+        "--trusted-proxy",
+        action="append",
+        default=None,
+        metavar="IP/CIDR",
+        help="Trust forwarding headers only from this proxy; repeat for multiple proxies.",
+    )
     opts = parser.parse_args()
 
-    server, _ = start_web_server(host=opts.host, port=opts.port, auth_token=opts.auth_token)
+    server, _ = start_web_server(
+        host=opts.host,
+        port=opts.port,
+        auth_token=opts.auth_token,
+        trusted_proxies=opts.trusted_proxy,
+    )
     if opts.username.strip():
         plugin_main.tk.Username = opts.username.strip()
         plugin_main.tk.start_thread()

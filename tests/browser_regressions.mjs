@@ -303,3 +303,50 @@ test("overlay restart isolates sequence numbers and rejects stale instances", as
     window.close();
   }
 });
+
+test("overlay never opens anonymous SSE when auth is required", async () => {
+  const errors = [];
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on("jsdomError", (error) => errors.push(error));
+  const dom = new JSDOM(overlayHtml, {
+    url: "https://overlay.test/",
+    runScripts: "outside-only",
+    virtualConsole,
+  });
+  const { window } = dom;
+  window.Headers = Headers;
+  window.localStorage.removeItem(TOKEN_KEY);
+  let nativeStarts = 0;
+  let fetchStarts = 0;
+  window.EventSource = class {
+    constructor(url) {
+      nativeStarts += 1;
+      this.url = url;
+    }
+    close() {}
+  };
+  window.createLiveEventStream = () => {
+    fetchStarts += 1;
+    return { close() {} };
+  };
+  window.fetch = async (input) => {
+    const url = String(typeof input === "string" ? input : input.url);
+    if (url.endsWith("/api/health")) {
+      return fakeResponse(200, { ok: true, authRequired: true });
+    }
+    if (url.endsWith("/api/status")) {
+      return fakeResponse(401, { ok: false, error: "Unauthorized" });
+    }
+    return fakeResponse(404, { ok: false });
+  };
+
+  try {
+    window.eval(overlayJs);
+    await sleep(100);
+    assert.equal(nativeStarts, 0, "native EventSource must not be anonymous");
+    assert.equal(fetchStarts, 0, "fetch SSE must not be anonymous");
+    assert.deepEqual(errors, []);
+  } finally {
+    window.close();
+  }
+});

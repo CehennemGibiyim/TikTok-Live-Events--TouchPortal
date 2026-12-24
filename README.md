@@ -69,7 +69,7 @@ TIKTOK_DASHBOARD_TRUSTED_PROXIES="10.0.0.0/8,192.168.1.10" python3 web_server.py
 python3 web_server.py --port 8080 --trusted-proxy 10.0.0.0/8 --trusted-proxy 192.168.1.10
 ```
 
-Proxy, kendisine gelen isteğin **hemen öncesindeki client IP'sini `X-Forwarded-For` zincirinin sağına eklemelidir**. Uygulama zinciri sağdan sola kontrollü biçimde yürür; doğrudan gelen ve güvenilmeyen peer'lerin header ile limiter kimliğini değiştirmesine izin vermez. `0.0.0.0/0` gibi bütün interneti güvenmek yerine yalnızca proxy IP'lerini listeleyin. Geçersiz IP/CIDR yapılandırması sunucunun başlamasını hata vererek durdurur. `::ffff:127.0.0.1/128` gibi IPv4-mapped IPv6 girdileri eşdeğer IPv4 adres/CIDR'ına normalize edilir; native IPv6 ağları değiştirilmez.
+Proxy, kendisine gelen isteğin **hemen öncesindeki client IP'sini `X-Forwarded-For` zincirinin sağına eklemelidir**. Uygulama zinciri sağdan sola kontrollü biçimde yürür; doğrudan gelen ve güvenilmeyen peer'lerin header ile limiter kimliğini değiştirmesine izin vermez. Tekrarlanan `X-Forwarded-For` alanları wire sırasıyla birleştirilerek tek zincir gibi değerlendirilir; sol uçtaki spoofed değerler ayrı limiter bütçesi oluşturamaz. `0.0.0.0/0` gibi bütün interneti güvenmek yerine yalnızca proxy IP'lerini listeleyin. Geçersiz IP/CIDR yapılandırması sunucunun başlamasını hata vererek durdurur. `::ffff:127.0.0.1/128` gibi IPv4-mapped IPv6 girdileri eşdeğer IPv4 adres/CIDR'ına normalize edilir; native IPv6 ağları değiştirilmez.
 
 ## Development & Testing
 ```bash

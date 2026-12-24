@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import os
 import tempfile
@@ -315,6 +317,81 @@ class TestAuthSecurity(unittest.TestCase):
             port, "POST", "/api/auth", payload={"token": "wrong-final-2"}
         )
         self.assertEqual(status, 429)
+
+
+    def test_duplicate_forwarded_headers_cannot_create_fresh_budgets(self):
+        port = self.start_secure_server(
+            max_failures=2,
+            window_seconds=60,
+            trusted_proxies=["127.0.0.1"],
+        )
+
+        def authenticate(token, forwarded_values):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                body = json.dumps({"token": token}).encode("utf-8")
+                connection.putrequest("POST", "/api/auth")
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(len(body)))
+                for value in forwarded_values:
+                    connection.putheader("X-Forwarded-For", value)
+                connection.endheaders(body)
+                response = connection.getresponse()
+                return response.status, json.loads(response.read() or b"{}")
+            finally:
+                connection.close()
+
+        # Multiple field lines have the same list semantics as one comma-
+        # separated field. The rightmost untrusted hop is the real client;
+        # changing a spoofed leftmost line must not create a new budget.
+        status, _ = authenticate(
+            "wrong-a", ["203.0.113.200", "198.51.100.8"]
+        )
+        self.assertEqual(status, 401)
+        status, _ = authenticate(
+            "wrong-b", ["203.0.113.201", "198.51.100.8"]
+        )
+        self.assertEqual(status, 429)
+
+    def test_malformed_unicode_token_is_a_counted_401(self):
+        port = self.start_secure_server(max_failures=2, window_seconds=60)
+        status, response, _ = self.request(
+            port,
+            "POST",
+            "/api/auth",
+            payload={"token": "\ud800"},
+        )
+        self.assertEqual(status, 401)
+        self.assertFalse(response["ok"])
+        self.assertFalse(web_server._tokens_equal("\ud800", "secret"))
+
+        status, _, _ = self.request(
+            port,
+            "POST",
+            "/api/auth",
+            payload={"token": "wrong-after-surrogate"},
+        )
+        self.assertEqual(status, 429)
+
+    def test_rate_limiter_enforces_budget_under_concurrency(self):
+        limiter = web_server.AuthRateLimiter(
+            max_failures=8,
+            window_seconds=60,
+            clock=lambda: 100.0,
+        )
+        workers = 24
+        barrier = threading.Barrier(workers)
+
+        def record_failure():
+            barrier.wait(timeout=5)
+            return limiter.record_failure("shared-client")
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda _: record_failure(), range(workers)))
+
+        self.assertEqual(len(limiter._failures["shared-client"]), 8)
+        self.assertEqual(sum(result == 0 for result in results), 7)
+        self.assertGreater(limiter.retry_after("shared-client"), 0)
 
 
 if __name__ == "__main__":

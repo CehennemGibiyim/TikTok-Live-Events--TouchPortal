@@ -1,8 +1,10 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import io
 import json
 import os
+import queue
 import sqlite3
 import tempfile
 import threading
@@ -948,6 +950,60 @@ class TestWebRegressions(RegressionTestCase):
         late_connection = MagicMock()
         store.register_connection(late_connection)
         late_connection.shutdown.assert_called_once()
+
+    def test_sse_keepalive_wakes_and_unsubscribes(self):
+        class FakeQueue:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    raise queue.Empty
+                return None
+
+        class FakeStore:
+            def __init__(self):
+                self.queue = FakeQueue()
+                self.unsubscribed = []
+
+            def subscribe(self):
+                return self.queue
+
+            def snapshot(self):
+                return {"metrics": {}}
+
+            def unsubscribe(self, subscriber):
+                self.unsubscribed.append(subscriber)
+
+        fake_store = FakeStore()
+        with patch.dict(os.environ, {
+            "TIKTOK_DASHBOARD_TOKEN": "",
+            "TIKTOK_DASHBOARD_TRUSTED_PROXIES": "",
+        }):
+            handler_cls = web_server.create_handler(fake_store)
+        handler = object.__new__(handler_cls)
+        handler.wfile = io.BytesIO()
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        handler._send_cors_headers = MagicMock()
+
+        handler._handle_sse()
+
+        self.assertIn(b": keepalive\n\n", handler.wfile.getvalue())
+        self.assertEqual(fake_store.queue.calls, 2)
+        self.assertEqual(fake_store.unsubscribed, [fake_store.queue])
+
+    def test_sse_subscriber_queue_is_bounded_and_drops_oldest(self):
+        store = web_server.DashboardStore(self.client)
+        self.addCleanup(store.close)
+        subscriber = store.subscribe()
+        for sequence in range(205):
+            store._push_queue(subscriber, {"sequence": sequence})
+
+        self.assertEqual(subscriber.qsize(), 200)
+        self.assertEqual(subscriber.get_nowait(), {"sequence": 5})
 
     def test_backend_instance_id_distinguishes_restarted_event_sequences(self):
         restarted = web_server.DashboardStore(self.client)

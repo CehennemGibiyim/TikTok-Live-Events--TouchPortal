@@ -652,12 +652,15 @@
 
   async function init() {
     let connected = false;
+    let authRequired = false;
     for (const candidate of [apiBase, "."]) {
       try {
         const r = await fetch(`${candidate}/api/health`, { cache: "no-store" });
-        if (r.ok && (await r.json()).ok) {
+        const health = r.ok ? await r.json() : null;
+        if (health?.ok) {
           apiBase = candidate;
           connected = true;
+          authRequired = Boolean(health.authRequired);
           break;
         }
       } catch {
@@ -688,6 +691,13 @@
       clearTimeout(initRetryTimer);
       initRetryTimer = null;
     }
+    const token = localStorage.getItem("tiktoklive_api_token") || "";
+    if (authRequired && !token) {
+      // OBS has no login form. Retry so a token added by the dashboard can be
+      // picked up later, but never open an anonymous authenticated stream.
+      scheduleInitRetry();
+      return;
+    }
     try {
       const st = await fetch(`${apiBase}/api/status`, { cache: "no-store" });
       if (st.ok) renderSnapshot(await st.json());
@@ -704,7 +714,6 @@
         scheduleRefresh();
       }
     };
-    const token = localStorage.getItem("tiktoklive_api_token") || "";
     if (!token && typeof EventSource !== "undefined") {
       eventSource = new EventSource(`${apiBase}/api/events`);
       eventSource.onmessage = (ev) => {

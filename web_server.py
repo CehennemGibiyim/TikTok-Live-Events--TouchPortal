@@ -77,7 +77,13 @@ AUTH_WINDOW_SECONDS = 15 * 60
 
 def _tokens_equal(provided: str, expected: str) -> bool:
     """Compare UTF-8 tokens without data-dependent string comparison."""
-    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+    try:
+        provided_bytes = provided.encode("utf-8")
+        expected_bytes = expected.encode("utf-8")
+    except UnicodeEncodeError:
+        # Malformed Unicode is an invalid credential, not a server error.
+        return False
+    return hmac.compare_digest(provided_bytes, expected_bytes)
 
 
 _IPV4_MAPPED_BLOCK = ipaddress.ip_network("::ffff:0:0/96")
@@ -720,9 +726,13 @@ def create_handler(
                 return True
             # Forwarded headers are opt-in and accepted only from explicitly
             # trusted socket peers; direct clients cannot spoof their budget.
+            # Repeated field lines have the same list semantics as one
+            # comma-separated field, so preserve all of them in wire order.
+            forwarded_values = self.headers.get_all("X-Forwarded-For", [])
+            forwarded_for = ", ".join(forwarded_values) if forwarded_values else None
             client_key = _resolve_client_ip(
                 str(self.client_address[0]),
-                self.headers.get("X-Forwarded-For"),
+                forwarded_for,
                 trusted_proxy_networks,
             )
             retry_after = auth_limiter.retry_after(client_key)

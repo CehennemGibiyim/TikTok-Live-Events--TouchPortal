@@ -69,7 +69,7 @@ TIKTOK_DASHBOARD_TRUSTED_PROXIES="10.0.0.0/8,192.168.1.10" python3 web_server.py
 python3 web_server.py --port 8080 --trusted-proxy 10.0.0.0/8 --trusted-proxy 192.168.1.10
 ```
 
-Proxy, kendisine gelen isteğin **hemen öncesindeki client IP'sini `X-Forwarded-For` zincirinin sağına eklemelidir**. Uygulama zinciri sağdan sola kontrollü biçimde yürür; doğrudan gelen ve güvenilmeyen peer'lerin header ile limiter kimliğini değiştirmesine izin vermez. Tekrarlanan `X-Forwarded-For` alanları wire sırasıyla birleştirilerek tek zincir gibi değerlendirilir; sol uçtaki spoofed değerler ayrı limiter bütçesi oluşturamaz. `0.0.0.0/0` gibi bütün interneti güvenmek yerine yalnızca proxy IP'lerini listeleyin. Geçersiz IP/CIDR yapılandırması sunucunun başlamasını hata vererek durdurur. `::ffff:127.0.0.1/128` gibi IPv4-mapped IPv6 girdileri eşdeğer IPv4 adres/CIDR'ına normalize edilir; native IPv6 ağları değiştirilmez.
+Proxy, kendisine gelen isteğin **hemen öncesindeki client IP'sini `X-Forwarded-For` zincirinin sağına eklemelidir**. Uygulama zinciri sağdan sola kontrollü biçimde yürür; doğrudan gelen ve güvenilmeyen peer'lerin header ile limiter kimliğini değiştirmesine izin vermez. Tekrarlanan `X-Forwarded-For` alanları wire sırasıyla birleştirilerek tek zincir gibi değerlendirilir; sol uçtaki spoofed değerler ayrı limiter bütçesi oluşturamaz. `0.0.0.0/0` gibi bütün interneti güvenmek yerine yalnızca proxy IP'lerini listeleyin. Geçersiz IP/CIDR yapılandırması sunucunun başlamasını hata vererek durdurur. `::ffff:127.0.0.1/128` gibi IPv4-mapped IPv6 girdileri eşdeğer IPv4 adres/CIDR'ına normalize edilir; native IPv6 ağları değiştirilmez. `--host ::1` gibi IPv6 literal'lerinde dashboard IPv6 socket açar.
 
 ## Development & Testing
 ```bash
@@ -94,6 +94,13 @@ TIKTOK_V7_TEST_PATH=/tmp/tiktok-v7-packages python3 -m unittest -v tests.test_ti
 # Requires Node.js 22.17+; this does not launch or certify an OBS process.
 npm install --prefix /tmp/tiktok-chromium playwright-core@1.66.1 @sparticuz/chromium@158.0.1
 TIKTOK_CHROMIUM_PATH=/tmp/tiktok-chromium/node_modules python3 -m unittest -v tests.test_chromium_regressions
+
+# Real client -> nginx proxy1 -> nginx proxy2 -> dashboard integration.
+# Also covers duplicate XFF fields and native IPv6 ::1 fail-closed fallback.
+# Requires loopback source aliases; skips when no nginx binary is found/configured.
+TIKTOK_NGINX_BINARY=/usr/sbin/nginx python3 -m unittest -v tests.test_proxy_integration.TestRealNginxProxyIntegration
 ```
+
+GitHub Actions'daki `test-and-validate` job'u Ubuntu nginx kurarak aynı hedefli sınıfı çalıştırır; varsayılan local test discovery'nin mevcut skip davranışı korunur.
 
 Production remains on TikTokLive 5.0.8 / pyee 11.0.0. TikTokLive 7.0.1 requires pyee 13.0.1, while TouchPortal-API 1.7.10 still imports `ExecutorEventEmitter` from the pyee root export removed in pyee 13. TikTokLive 6.5.3 accepts pyee 11 but removes `TikTokLive.types`, so it is not a drop-in upgrade either. The v7 probe must not be treated as full plugin v7 certification. Browser tests use a temporary SQLite database and never require the real `data/stream_data.db`.

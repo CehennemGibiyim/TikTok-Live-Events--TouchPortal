@@ -33,3 +33,15 @@ jobs:
       - name: Run Python unit tests
         run: |
           python3 -m unittest discover -s tests -v
+
+      - name: Install nginx for real proxy integration
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx
+          /usr/sbin/nginx -v
+
+      - name: Run real nginx proxy integration
+        env:
+          TIKTOK_NGINX_BINARY: /usr/sbin/nginx
+        run: |
+          python3 -m unittest -v tests.test_proxy_integration.TestRealNginxProxyIntegration

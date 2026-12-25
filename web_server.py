@@ -1382,6 +1382,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, handler_cls, store: DashboardStore) -> None:
         self.dashboard_store = store
+        if ":" in server_address[0]:
+            # Select the family before TCPServer creates and binds the socket.
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, handler_cls)
 
     def server_close(self) -> None:

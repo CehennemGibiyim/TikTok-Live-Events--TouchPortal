@@ -95,6 +95,9 @@ TIKTOK_V7_TEST_PATH=/tmp/tiktok-v7-packages python3 -m unittest -v tests.test_ti
 npm install --prefix /tmp/tiktok-chromium playwright-core@1.66.1 @sparticuz/chromium@158.0.1
 TIKTOK_CHROMIUM_PATH=/tmp/tiktok-chromium/node_modules python3 -m unittest -v tests.test_chromium_regressions
 
+# Deterministic proxy resolver differential/fuzz checks; no nginx required.
+python3 -m unittest -v tests.test_proxy_fuzz
+
 # Real client -> nginx proxy1 -> nginx proxy2 -> dashboard integration.
 # Also covers duplicate XFF fields and native IPv6 ::1 fail-closed fallback.
 # Requires loopback source aliases; skips when no nginx binary is found/configured.

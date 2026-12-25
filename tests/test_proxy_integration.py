@@ -351,6 +351,33 @@ class TestProxyIntegration(unittest.TestCase):
         )
         self.assertEqual(status, 429)
 
+    def test_malformed_leftmost_does_not_change_real_client_budget(self):
+        dashboard_port = self.start_dashboard()
+        proxy2 = self.start_proxy(dashboard_port, "127.0.0.3")
+        proxy1 = self.start_proxy(proxy2.port, "127.0.0.2")
+
+        status, _ = self.authenticate(
+            proxy1.port, "127.0.0.4", "wrong-a", "203.0.113.200"
+        )
+        self.assertEqual(status, 401)
+
+        # The real client and trusted proxy are to the right of this invalid
+        # spoof value. Once the closest untrusted hop is found, values farther
+        # left must not move the request to a different limiter budget.
+        status, _ = self.authenticate(
+            proxy1.port, "127.0.0.4", "wrong-b", "not-an-ip"
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(proxy1.forwarded_headers[-1], "not-an-ip, 127.0.0.4")
+        self.assertEqual(
+            proxy2.forwarded_headers[-1], "not-an-ip, 127.0.0.4, 127.0.0.2"
+        )
+
+        status, _ = self.authenticate(
+            proxy1.port, "127.0.0.4", "wrong-c", "203.0.113.201"
+        )
+        self.assertEqual(status, 429)
+
 
 class TestDashboardSocketFamily(unittest.TestCase):
     def test_ipv6_literal_binds_an_ipv6_socket(self):

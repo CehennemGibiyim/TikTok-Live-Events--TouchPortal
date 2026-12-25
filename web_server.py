@@ -145,7 +145,9 @@ def _resolve_client_ip(
 
     Forwarding headers are considered only when the socket peer is explicitly
     trusted. The chain is walked right-to-left and the closest untrusted hop is
-    used. Invalid or entirely trusted chains fail closed to the socket peer.
+    used. Malformed hops encountered during that walk and entirely trusted
+    chains fail closed to the socket peer; values farther left are irrelevant
+    once the client has been selected.
     """
     peer_ip = _parse_ip(peer)
     if peer_ip is None:
@@ -154,13 +156,12 @@ def _resolve_client_ip(
     if not _is_trusted_proxy(peer_ip, trusted_proxies) or not forwarded_for:
         return peer_key
 
-    hops = []
-    for value in forwarded_for.split(","):
+    # Stop at the closest untrusted hop. Values farther left are spoofable and
+    # must not change the limiter identity, even when they are malformed.
+    for value in reversed(forwarded_for.split(",")):
         address = _parse_ip(value)
         if address is None:
             return peer_key
-        hops.append(address)
-    for address in reversed(hops):
         if not _is_trusted_proxy(address, trusted_proxies):
             return str(address)
     return peer_key

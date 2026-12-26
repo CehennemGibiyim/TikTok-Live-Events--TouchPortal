@@ -9,13 +9,14 @@ import unittest
 
 
 class TestChromiumRegressions(unittest.TestCase):
-    def test_dashboard_auth_and_overlay_restart_in_real_chromium(self):
+    def test_dashboard_auth_overlay_restart_and_reconnect_in_real_chromium(self):
         """Run actual dashboard/overlay documents in an isolated Chromium.
 
         Playwright and the Chromium binary are optional test-only dependencies.
         Set TIKTOK_CHROMIUM_PATH to a directory containing playwright-core and
         @sparticuz/chromium. HTTP/SSE is mocked locally; no TikTok or OBS
-        process connection is attempted.
+        process connection is attempted. The reconnect case covers EOF, 429,
+        authenticated retry, CRLF framing, and close cleanup.
         """
         modules_path = os.environ.get("TIKTOK_CHROMIUM_PATH")
         if not modules_path:
@@ -76,7 +77,7 @@ finally:
                 env=env,
                 text=True,
                 capture_output=True,
-                timeout=120,
+                timeout=180,
                 check=False,
             )
             self.assertEqual(
@@ -86,7 +87,7 @@ finally:
             )
             self.assertEqual(
                 completed.stdout.count("PASS real Chromium"),
-                4,
+                5,
                 msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
             )
             self.assertIn("Chromium version", completed.stdout)

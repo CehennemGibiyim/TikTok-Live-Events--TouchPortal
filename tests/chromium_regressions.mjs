@@ -35,6 +35,9 @@ const types = {
 const streams = new Set();
 const eventRequests = [];
 let rejectGood = false;
+let reconnectMode = false;
+let reconnectEventCount = 0;
+const reconnectTokens = [];
 let holdOld = false;
 let holdOldStatus = false;
 let oldGateOpen = false;
@@ -61,6 +64,43 @@ const server = http.createServer(async (req, res) => {
     return send(valid ? 200 : 401, valid ? { ok: true } : { error: "invalid" });
   }
   if (url.pathname === "/api/events") {
+    if (reconnectMode) {
+      reconnectEventCount += 1;
+      reconnectTokens.push(token);
+      if (token !== "good-token") {
+        return send(401, { error: "unauthorized" });
+      }
+      if (reconnectEventCount === 1) {
+        // A real EOF must drive the fetch reader into its reconnect path.
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        res.write(`data: ${JSON.stringify({ type: "snapshot", snapshot })}\n\n`);
+        res.end();
+        return;
+      }
+      if (reconnectEventCount === 2) {
+        // The next attempt is rate-limited; the reader must honor the header
+        // and make another authenticated attempt instead of stopping.
+        return send(429, { error: "rate limited" }, { "Retry-After": "1" });
+      }
+      const reconnected = {
+        ...snapshot,
+        metrics: { ...snapshot.metrics, viewers: "33" },
+      };
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      // CRLF is intentional: a parser which only recognizes LF LF cannot
+      // produce the viewer update asserted below.
+      res.write(`data: ${JSON.stringify({ type: "snapshot", snapshot: reconnected })}\r\n\r\n`);
+      streams.add(res);
+      req.on("close", () => streams.delete(res));
+      return;
+    }
     eventRequests.push(token);
     if (token === "old-token" && holdOld) await waitForOldGate();
     if (token !== "good-token" || rejectGood) {
@@ -118,8 +158,8 @@ const errors = [];
 const push = (data) => {
   for (const res of streams) res.write(`data: ${JSON.stringify(data)}\n\n`);
 };
-const waitForCondition = async (predicate, label) => {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+const waitForCondition = async (predicate, label, attempts = 200) => {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -247,11 +287,42 @@ try {
   assert.equal(eventRequests.filter((token) => token === "good-token").length >= 1, true);
   console.log("PASS real Chromium late old-request 401 preserves newly verified token");
 
+  // Use a fresh document so the reconnect scenario cannot be affected by the
+  // earlier auth/restart pages. The actual production scripts remain in use.
+  await lateContext.close();
+  await context.close();
+  await waitForCondition(() => streams.size === 0, "previous Chromium streams close");
+  reconnectMode = true;
+  const reconnectContext = await browser.newContext();
+  await reconnectContext.addInitScript(() => {
+    try { localStorage.setItem("tiktoklive_api_token", "good-token"); } catch { /* about:blank */ }
+  });
+  const reconnectPage = await reconnectContext.newPage();
+  reconnectPage.on("pageerror", (error) => errors.push(String(error)));
+  await reconnectPage.goto(base + "/index.html");
+  await waitForCondition(
+    () => reconnectEventCount >= 3,
+    "authenticated reconnect after EOF and 429",
+    400,
+  );
+  await reconnectPage.waitForFunction(
+    () => document.getElementById("metricViewers").textContent === "33",
+  );
+  assert.deepEqual(
+    reconnectTokens.slice(0, 3),
+    ["good-token", "good-token", "good-token"],
+    "every reconnect must retain the authenticated token",
+  );
+  console.log("PASS real Chromium EOF/429 reconnect, authenticated retry, CRLF frame");
+  await reconnectContext.close();
+  await waitForCondition(() => streams.size === 0, "reconnect SSE close");
+
   console.log("Chromium version", browser.version());
   assert.deepEqual(errors, []);
 } finally {
   releaseOld();
   rejectGood = false;
+  reconnectMode = false;
   for (const res of streams) res.end();
   await browser.close();
   await new Promise((resolve) => server.close(resolve));

@@ -35,7 +35,7 @@ function fakeResponse(status, data, headers = {}) {
   };
 }
 
-function appHarness({ storedToken = null, onAuth, onStatus } = {}) {
+function appHarness({ storedToken = null, onAuth, onStatus, onEvents } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on("jsdomError", (error) => errors.push(error));
@@ -50,11 +50,30 @@ function appHarness({ storedToken = null, onAuth, onStatus } = {}) {
   else window.localStorage.setItem(TOKEN_KEY, storedToken);
 
   const requests = [];
+  const streamCloseCounts = [];
   let streamStarts = 0;
   let streamCloses = 0;
-  window.createLiveEventStream = () => {
+  window.createLiveEventStream = (url, onPayload, onError) => {
+    const streamIndex = streamStarts;
     streamStarts += 1;
-    return { close() { streamCloses += 1; } };
+    streamCloseCounts[streamIndex] = 0;
+    const stream = {
+      close() {
+        streamCloses += 1;
+        streamCloseCounts[streamIndex] += 1;
+      },
+    };
+    if (onEvents) {
+      // Let startSSE assign eventSource before the mocked response arrives.
+      Promise.resolve().then(() => window.fetch(url)).then((response) => {
+        if (!response.ok) {
+          const error = new Error(`Event stream HTTP ${response.status}`);
+          error.status = response.status;
+          onError(error);
+        }
+      });
+    }
+    return stream;
   };
   window.fetch = async (input, init = {}) => {
     const url = String(typeof input === "string" ? input : input.url);
@@ -76,6 +95,7 @@ function appHarness({ storedToken = null, onAuth, onStatus } = {}) {
     if (url.endsWith("/api/catalog")) {
       return fakeResponse(200, { plugin: {}, settings: [], categories: [], stats: {} });
     }
+    if (url.endsWith("/api/events") && onEvents) return onEvents();
     return fakeResponse(404, { ok: false });
   };
   window.eval(appJs);
@@ -85,6 +105,7 @@ function appHarness({ storedToken = null, onAuth, onStatus } = {}) {
     errors,
     get streamStarts() { return streamStarts; },
     get streamCloses() { return streamCloses; },
+    get streamCloseCounts() { return streamCloseCounts; },
     close() { window.close(); },
   };
 }
@@ -349,6 +370,84 @@ test("late 401 for an old token cannot erase a newly verified token", async () =
     releaseStatus();
     await sleep(40);
     assert.equal(window.localStorage.getItem(TOKEN_KEY), "good");
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("late status 401 after same-token reauth preserves the verified session", async () => {
+  let releaseOldStatus;
+  let statusCalls = 0;
+  const harness = appHarness({
+    storedToken: "same-token",
+    onStatus: () => {
+      statusCalls += 1;
+      if (statusCalls === 1) {
+        return new Promise((resolve) => {
+          releaseOldStatus = () => resolve(fakeResponse(401, { ok: false }));
+        });
+      }
+      return fakeResponse(200, overlaySnapshot("instance"));
+    },
+    onAuth: () => fakeResponse(200, { ok: true, authRequired: true }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => typeof releaseOldStatus === "function", "pending old status request");
+    await submitToken(window, "same-token");
+    await waitFor(
+      () => window.document.getElementById("toast").textContent.includes("doğrulandı"),
+      "same-token reauthentication",
+    );
+
+    releaseOldStatus();
+    await sleep(50);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "same-token");
+    assert.equal(window.document.getElementById("authBanner").classList.contains("hidden"), true);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("late dashboard 401 for same-token reauth cannot close replacement SSE", async () => {
+  let releaseOldEvents;
+  const oldEvents = new Promise((resolve) => {
+    releaseOldEvents = () => resolve(fakeResponse(401, { ok: false }));
+  });
+  let eventCalls = 0;
+  const harness = appHarness({
+    storedToken: "same-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onAuth: () => fakeResponse(200, { ok: true, authRequired: true }),
+    onEvents: () => {
+      eventCalls += 1;
+      return eventCalls === 1 ? oldEvents : fakeResponse(200, { ok: true });
+    },
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await waitFor(
+      () => harness.requests.some((request) => request.url.endsWith("/api/events")),
+      "pending initial dashboard stream request",
+    );
+
+    // Re-authenticate with the same credential through the real form handler.
+    await submitToken(window, "same-token");
+    await waitFor(() => harness.streamStarts === 2, "replacement dashboard stream");
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "same-token");
+    assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamCloseCounts[1], 0);
+
+    // The retired request fails only after the replacement is active.
+    releaseOldEvents();
+    await sleep(50);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "same-token");
+    assert.equal(harness.streamStarts, 2);
+    assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamCloseCounts[1], 0);
     assert.deepEqual(harness.errors, []);
   } finally {
     harness.close();

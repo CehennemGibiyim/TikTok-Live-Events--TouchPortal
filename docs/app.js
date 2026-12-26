@@ -8,11 +8,13 @@
   let eventSource = null;
   let statusRefreshTimer = null;
   let apiToken = localStorage.getItem(TOKEN_KEY) || "";
+  let authGeneration = 0;
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async (input, init = {}) => {
     const urlStr = typeof input === "string" ? input : input?.url || "";
     const requestToken = apiToken;
+    const requestGeneration = authGeneration;
     let requestInit = init;
     if (requestToken && urlStr.includes("/api/")) {
       const headers = new Headers(init.headers || {});
@@ -29,11 +31,14 @@
     } else if (
       response.status === 401 &&
       requestToken &&
+      requestGeneration === authGeneration &&
       apiToken === requestToken &&
       !urlStr.includes("/api/auth")
     ) {
       // A late response for an old request must not erase a newly verified
-      // token. Stop authenticated SSE reconnects before asking for a new login.
+      // token, even when the replacement login reused the same credential.
+      // Stop authenticated SSE reconnects before asking for a new login.
+      authGeneration += 1;
       apiToken = "";
       localStorage.removeItem(TOKEN_KEY);
       if (eventSource) {
@@ -2830,6 +2835,10 @@
       if (resp.ok) {
         // Never persist an unverified credential: the fetch wrapper would
         // otherwise replay it in background requests and consume the limit.
+        // A successful login starts a new auth epoch even when it reuses the
+        // same credential, so late responses from the previous session cannot
+        // revoke the replacement session or its stream.
+        authGeneration += 1;
         apiToken = tok;
         localStorage.setItem(TOKEN_KEY, tok);
         els.authBanner?.classList.add("hidden");

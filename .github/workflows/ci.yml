@@ -16,6 +16,14 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Node.js for browser regressions
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install isolated jsdom for browser regressions
+        run: npm install --prefix /tmp/tiktok-jsdom --no-audit --no-fund jsdom@26.1.0
+
       - name: Install dependencies
         run: |
           python3 -m pip install --upgrade pip
@@ -31,6 +39,8 @@ jobs:
           git diff --exit-code docs/data/plugin-catalog.json
 
       - name: Run Python unit tests
+        env:
+          TIKTOK_JSDOM_PATH: /tmp/tiktok-jsdom/node_modules/jsdom
         run: |
           python3 -m unittest discover -s tests -v
 

@@ -58,7 +58,7 @@ class TestArtifactArchive(unittest.TestCase):
             executable, plugin_dir = smoke.extract_artifact(archive_path, destination)
 
             self.assertEqual(executable.read_bytes(), b"test executable")
-            self.assertEqual(plugin_dir, destination / PLUGIN_FOLDER)
+            self.assertEqual(plugin_dir, (destination / PLUGIN_FOLDER).resolve())
             self.assertTrue((plugin_dir / "entry.tp").is_file())
             self.assertTrue((plugin_dir / "start.sh").is_file())
             self.assertTrue((plugin_dir / "docs" / "nested" / "extra.js").is_file())

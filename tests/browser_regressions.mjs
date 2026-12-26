@@ -117,6 +117,25 @@ async function submitToken(window, token) {
   form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
 }
 
+function dispatchTokenStorageEvent(window, oldValue, newValue) {
+  // A real storage event is delivered to other documents, not the writer.
+  // Dispatch it explicitly to model this window as the receiving tab.
+  window.dispatchEvent(new window.StorageEvent("storage", {
+    key: TOKEN_KEY,
+    oldValue,
+    newValue,
+    storageArea: window.localStorage,
+    url: window.location.href,
+  }));
+}
+
+function setTokenFromOtherTab(window, token) {
+  const oldValue = window.localStorage.getItem(TOKEN_KEY);
+  if (token === null) window.localStorage.removeItem(TOKEN_KEY);
+  else window.localStorage.setItem(TOKEN_KEY, token);
+  dispatchTokenStorageEvent(window, oldValue, token);
+}
+
 function overlaySnapshot(instanceId, events = []) {
   return {
     instanceId,
@@ -454,6 +473,271 @@ test("late dashboard 401 for same-token reauth cannot close replacement SSE", as
   }
 });
 
+test("dashboard storage token replacement retires old SSE and ignores late 401", async () => {
+  let releaseOldEvents;
+  const oldEvents = new Promise((resolve) => {
+    releaseOldEvents = () => resolve(fakeResponse(401, { ok: false }));
+  });
+  let eventCalls = 0;
+  const harness = appHarness({
+    storedToken: "old-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => {
+      eventCalls += 1;
+      return eventCalls === 1 ? oldEvents : fakeResponse(200, { ok: true });
+    },
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await waitFor(
+      () => harness.requests.some((request) => request.url.endsWith("/api/events")),
+      "pending old dashboard stream",
+    );
+
+    setTokenFromOtherTab(window, "new-token");
+    await waitFor(() => harness.streamStarts === 2, "storage-triggered replacement stream");
+    assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.deepEqual(
+      harness.requests.filter((request) => request.url.endsWith("/api/events")).map((request) => request.token),
+      ["old-token", "new-token"],
+    );
+
+    releaseOldEvents();
+    await sleep(50);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "new-token");
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.equal(window.document.getElementById("authBanner").classList.contains("hidden"), true);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("dashboard storage logout closes SSE and a later login reopens it", async () => {
+  const harness = appHarness({
+    storedToken: "old-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => fakeResponse(200, { ok: true }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    setTokenFromOtherTab(window, null);
+    await waitFor(() => harness.streamCloses === 1, "storage-triggered dashboard logout");
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), null);
+    assert.equal(window.document.getElementById("authBanner").classList.contains("hidden"), false);
+    await sleep(40);
+    assert.equal(harness.streamStarts, 1, "logout must not open anonymous SSE");
+
+    setTokenFromOtherTab(window, "new-token");
+    await waitFor(() => harness.streamStarts === 2, "storage-triggered dashboard login");
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.equal(window.document.getElementById("authBanner").classList.contains("hidden"), true);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("storage login supersedes a pending dashboard auth response", async () => {
+  let releaseAuth;
+  const harness = appHarness({
+    storedToken: "old-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => fakeResponse(200, { ok: true }),
+    onAuth: () => new Promise((resolve) => {
+      releaseAuth = () => resolve(fakeResponse(200, { ok: true, authRequired: true }));
+    }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await submitToken(window, "stale-login");
+    await waitFor(() => typeof releaseAuth === "function", "pending dashboard auth");
+
+    setTokenFromOtherTab(window, "new-token");
+    await sleep(30);
+    releaseAuth();
+    await sleep(50);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "new-token");
+    assert.equal(harness.streamStarts, 2);
+    assert.deepEqual(
+      harness.requests.filter((request) => request.url.endsWith("/api/events")).map((request) => request.token),
+      ["old-token", "new-token"],
+    );
+    assert.equal(window.document.querySelector("#authForm button").disabled, false);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("dashboard 401 respects a shared token write before storage event delivery", async () => {
+  let releaseOldEvents;
+  const oldEvents = new Promise((resolve) => {
+    releaseOldEvents = () => resolve(fakeResponse(401, { ok: false }));
+  });
+  let eventCalls = 0;
+  const harness = appHarness({
+    storedToken: "old-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => {
+      eventCalls += 1;
+      return eventCalls === 1 ? oldEvents : fakeResponse(200, { ok: true });
+    },
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await waitFor(
+      () => harness.requests.some((request) => request.url.endsWith("/api/events")),
+      "pending old dashboard stream",
+    );
+
+    // Shared storage changes synchronously in the writer; this tab's storage
+    // event is still queued. The late 401 must already observe the new value.
+    window.localStorage.setItem(TOKEN_KEY, "new-token");
+    releaseOldEvents();
+    await sleep(40);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "new-token");
+    assert.equal(harness.streamCloseCounts[0], 0);
+
+    dispatchTokenStorageEvent(window, "old-token", "new-token");
+    await waitFor(() => harness.streamStarts === 2, "replacement after queued storage event");
+    assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("shared token write supersedes pending auth before storage event delivery", async () => {
+  let releaseAuth;
+  const harness = appHarness({
+    storedToken: "old-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => fakeResponse(200, { ok: true }),
+    onAuth: () => new Promise((resolve) => {
+      releaseAuth = () => resolve(fakeResponse(200, { ok: true, authRequired: true }));
+    }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await submitToken(window, "stale-login");
+    await waitFor(() => typeof releaseAuth === "function", "pending dashboard auth");
+
+    window.localStorage.setItem(TOKEN_KEY, "new-token");
+    releaseAuth();
+    await sleep(50);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "new-token");
+    assert.equal(harness.streamStarts, 1, "stale auth opened a stream before the storage event");
+
+    dispatchTokenStorageEvent(window, "old-token", "new-token");
+    await waitFor(() => harness.streamStarts === 2, "replacement after queued storage event");
+    assert.deepEqual(
+      harness.requests.filter((request) => request.url.endsWith("/api/events")).map((request) => request.token),
+      ["old-token", "new-token"],
+    );
+    assert.equal(window.document.querySelector("#authForm button").disabled, false);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("local background 401 does not cancel a pending valid login", async () => {
+  let releaseAuth;
+  let statusCalls = 0;
+  const harness = appHarness({
+    storedToken: "old-token",
+    onStatus: () => {
+      statusCalls += 1;
+      return statusCalls === 1
+        ? fakeResponse(200, overlaySnapshot("instance"))
+        : fakeResponse(401, { ok: false });
+    },
+    onEvents: () => fakeResponse(200, { ok: true }),
+    onAuth: () => new Promise((resolve) => {
+      releaseAuth = () => resolve(fakeResponse(200, { ok: true, authRequired: true }));
+    }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await submitToken(window, "new-token");
+    await waitFor(() => typeof releaseAuth === "function", "pending valid login");
+
+    const backgroundStatus = await window.fetch("/api/status");
+    assert.equal(backgroundStatus.status, 401);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), null);
+    assert.equal(harness.streamCloseCounts[0], 1);
+
+    releaseAuth();
+    await waitFor(() => window.localStorage.getItem(TOKEN_KEY) === "new-token", "valid login after background 401");
+    await waitFor(() => harness.streamStarts === 2, "replacement stream after valid login");
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.equal(window.document.getElementById("authBanner").classList.contains("hidden"), true);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("failed same-token reauth revokes and closes the current dashboard stream", async () => {
+  const harness = appHarness({
+    storedToken: "same-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => fakeResponse(200, { ok: true }),
+    onAuth: () => fakeResponse(401, { ok: false, error: "Invalid API token" }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await submitToken(window, "same-token");
+    await waitFor(
+      () => window.document.getElementById("toast").textContent.includes("Geçersiz"),
+      "failed same-token reauth",
+    );
+    await sleep(40);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), null);
+    assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamStarts, 1, "failed reauth must not leave an anonymous reconnect");
+    assert.equal(window.document.getElementById("authBanner").classList.contains("hidden"), false);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("failed different-token login preserves the current dashboard session", async () => {
+  const harness = appHarness({
+    storedToken: "good-token",
+    onStatus: () => fakeResponse(200, overlaySnapshot("instance")),
+    onEvents: () => fakeResponse(200, { ok: true }),
+    onAuth: () => fakeResponse(401, { ok: false, error: "Invalid API token" }),
+  });
+  try {
+    const { window } = harness;
+    await waitFor(() => harness.streamStarts === 1, "initial dashboard stream");
+    await submitToken(window, "bad-new-token");
+    await waitFor(
+      () => window.document.getElementById("toast").textContent.includes("Geçersiz"),
+      "failed different-token login",
+    );
+    await sleep(40);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "good-token");
+    assert.equal(harness.streamStarts, 1);
+    assert.equal(harness.streamCloses, 0);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
 test("overlay restart isolates sequence numbers and rejects stale instances", async () => {
   const errors = [];
   const virtualConsole = new VirtualConsole();
@@ -624,6 +908,74 @@ test("late overlay 401 from a retired init cannot close replacement SSE", async 
     assert.equal(window.localStorage.getItem(TOKEN_KEY), "old-token");
     assert.equal(harness.streamStarts, 2);
     assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("overlay storage token replacement restarts SSE and rejects late 401", async () => {
+  let releaseOldEvents;
+  const oldEvents = new Promise((resolve) => {
+    releaseOldEvents = () => resolve(fakeResponse(401, { ok: false }));
+  });
+  let eventCalls = 0;
+  const harness = overlayAuthHarness(() => {
+    eventCalls += 1;
+    return eventCalls === 1 ? oldEvents : fakeResponse(200, { ok: true });
+  });
+  try {
+    const { window } = harness;
+    window.eval(overlayJs);
+    await waitFor(() => harness.streamStarts === 1, "initial overlay stream");
+    await waitFor(
+      () => harness.requests.some((request) => request.url.endsWith("/api/events")),
+      "pending old overlay stream",
+    );
+
+    setTokenFromOtherTab(window, "new-token");
+    await waitFor(() => harness.streamStarts === 2, "storage-triggered overlay replacement");
+    assert.equal(harness.streamCloseCounts[0], 1);
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.deepEqual(
+      harness.requests.filter((request) => request.url.endsWith("/api/events")).map((request) => request.token),
+      ["old-token", "new-token"],
+    );
+
+    releaseOldEvents();
+    await sleep(50);
+    assert.equal(window.localStorage.getItem(TOKEN_KEY), "new-token");
+    assert.equal(harness.streamCloseCounts[1], 0);
+    assert.deepEqual(harness.errors, []);
+  } finally {
+    harness.close();
+  }
+});
+
+test("overlay storage logout closes SSE and a later login reopens it immediately", async () => {
+  const harness = overlayAuthHarness(
+    () => fakeResponse(200, { ok: true }),
+    undefined,
+    { manualInitRetry: true },
+  );
+  try {
+    const { window } = harness;
+    window.eval(overlayJs);
+    await waitFor(() => harness.streamStarts === 1, "initial overlay stream");
+    setTokenFromOtherTab(window, null);
+    await waitFor(() => harness.streamCloses === 1, "storage-triggered overlay logout");
+    await waitFor(() => harness.pendingInitRetries === 1, "logged-out overlay retry");
+    await sleep(40);
+    assert.equal(harness.streamStarts, 1, "overlay logout must not open anonymous SSE");
+    assert.equal(
+      harness.requests.filter((request) => request.url.endsWith("/api/events") && !request.token).length,
+      0,
+    );
+
+    setTokenFromOtherTab(window, "new-token");
+    await waitFor(() => harness.streamStarts === 2, "immediate storage-triggered overlay login");
+    assert.equal(harness.pendingInitRetries, 0);
     assert.equal(harness.streamCloseCounts[1], 0);
     assert.deepEqual(harness.errors, []);
   } finally {

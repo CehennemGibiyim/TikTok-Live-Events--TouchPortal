@@ -16,7 +16,8 @@ class TestChromiumRegressions(unittest.TestCase):
         Set TIKTOK_CHROMIUM_PATH to a directory containing playwright-core and
         @sparticuz/chromium. HTTP/SSE is mocked locally; no TikTok or OBS
         process connection is attempted. The reconnect case covers EOF, 429,
-        authenticated retry, CRLF framing, and close cleanup.
+        authenticated retry, CRLF framing, and close cleanup. Real same-origin
+        pages also verify cross-tab storage login, replacement and logout.
         """
         modules_path = os.environ.get("TIKTOK_CHROMIUM_PATH")
         if not modules_path:
@@ -87,7 +88,7 @@ finally:
             )
             self.assertEqual(
                 completed.stdout.count("PASS real Chromium"),
-                5,
+                6,
                 msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
             )
             self.assertIn("Chromium version", completed.stdout)

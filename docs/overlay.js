@@ -773,5 +773,20 @@
     }
   }
 
+  window.addEventListener("storage", (event) => {
+    if (event.key !== "tiktoklive_api_token" && event.key !== null) return;
+    if (event.storageArea && event.storageArea !== window.localStorage) return;
+
+    // A dashboard in another tab changed the shared credential. Retire the
+    // current stream and invalidate every pending init request before reading
+    // the new token. init() also re-applies the auth-required anonymous guard.
+    if (initRetryTimer) {
+      clearTimeout(initRetryTimer);
+      initRetryTimer = null;
+    }
+    closeEventSource();
+    init();
+  });
+
   init();
 })();

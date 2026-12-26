@@ -39,7 +39,7 @@ class TestBrowserRegressions(unittest.TestCase):
             msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
         # Accept both Node's TAP and spec reporter summaries.
-        self.assertRegex(completed.stdout, r"(?:#|ℹ)\s+pass 13\b")
+        self.assertRegex(completed.stdout, r"(?:#|ℹ)\s+pass 23\b")
 
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@ jobs:
               with open(summary, 'a', encoding='utf-8') as stream:
                   stream.write('\n## Unit test output\n~~~text\n' + text + '\n~~~\n')
           if failed and text.strip():
-              message = text.strip()[-12000:]
+              message = text.strip()[-3500:]
               message = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
               print('::error::' + message)
           "

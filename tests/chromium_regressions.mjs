@@ -344,6 +344,7 @@ try {
   console.log("PASS real Chromium EOF/429 reconnect, authenticated retry, CRLF frame");
   await reconnectContext.close();
   await waitForCondition(() => streams.size === 0, "reconnect SSE close");
+  reconnectMode = false;
 
   // Real storage events require same-origin documents in one browser context.
   // Use two dashboards and one overlay so both closure-based dashboard auth and
@@ -438,6 +439,38 @@ try {
   await waitForCondition(() => streams.size === 0, "cross-tab Chromium streams close");
   syncMode = false;
   syncCurrentToken = "";
+
+  const networkContext = await browser.newContext();
+  await networkContext.addInitScript(() => {
+    try { localStorage.setItem("tiktoklive_api_token", "good-token"); } catch { /* about:blank */ }
+  });
+  const networkPage = await networkContext.newPage();
+  networkPage.on("pageerror", (error) => errors.push(String(error)));
+  const eventCountBeforeNetwork = eventRequests.length;
+  await networkPage.goto(base + "/index.html");
+  await waitForCondition(
+    () => eventRequests.length === eventCountBeforeNetwork + 1 && streams.size === 1,
+    "network test initial authenticated stream",
+  );
+
+  await networkContext.setOffline(true);
+  await waitForCondition(() => streams.size === 0, "offline abort closes the active stream");
+  const eventCountWhileOffline = eventRequests.length;
+  await networkPage.waitForTimeout(300);
+  assert.equal(eventRequests.length, eventCountWhileOffline, "offline pause generated a reconnect");
+
+  await networkContext.setOffline(false);
+  await waitForCondition(
+    () => eventRequests.length === eventCountWhileOffline + 1 && streams.size === 1,
+    "immediate authenticated reconnect after online",
+    40,
+  );
+  assert.equal(eventRequests.at(-1), "good-token");
+  await networkPage.waitForTimeout(100);
+  assert.equal(eventRequests.length, eventCountWhileOffline + 1, "online duplicated the reconnect");
+  console.log("PASS real Chromium offline pause and online authenticated reconnect");
+  await networkContext.close();
+  await waitForCondition(() => streams.size === 0, "network test stream close");
 
   console.log("Chromium version", browser.version());
   assert.deepEqual(errors, []);

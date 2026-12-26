@@ -94,7 +94,7 @@ python3 -m pip install --target /tmp/tiktok-v7-packages TikTokLive==7.0.1
 TIKTOK_V7_TEST_PATH=/tmp/tiktok-v7-packages python3 -m unittest -v tests.test_tiktok_v7_compat
 
 # SSE reconnect/parser checks: numeric and all HTTP-date Retry-After forms,
-# malformed-header fallback, backoff, CRLF frames and close cleanup.
+# malformed-header fallback, offline/online pause, backoff, CRLF and cleanup.
 node --test tests/sse_reconnect_regressions.mjs
 
 # Actual dashboard/overlay scripts in jsdom, including stale-401, cross-tab
@@ -104,7 +104,7 @@ TIKTOK_JSDOM_PATH=/tmp/tiktok-jsdom/node_modules/jsdom python3 -m unittest -v te
 
 # Actual dashboard/overlay HTML and JS in real Chromium, with local HTTP/SSE mocks.
 # Covers auth, cross-tab storage sync, overlay restart, EOF/429 reconnect,
-# authenticated retry and CRLF frames. Node.js 22.17+; CI runs this too.
+# authenticated retry, offline/online pause and CRLF frames. Node 22.17+; CI too.
 # No OBS process is launched or certified.
 npm install --prefix /tmp/tiktok-chromium --no-audit --no-fund playwright-core@1.66.1 @sparticuz/chromium@158.0.1
 TIKTOK_CHROMIUM_PATH=/tmp/tiktok-chromium/node_modules python3 -m unittest -v tests.test_chromium_regressions

@@ -37,7 +37,7 @@ function streamResponse({ status = 200, headers = {}, chunks = [] } = {}) {
   };
 }
 
-function harness(t, fetchImpl, { now = Date.UTC(2026, 0, 1) } = {}) {
+function harness(t, fetchImpl, { now = Date.UTC(2026, 0, 1), onLine = true } = {}) {
   const timers = new Map();
   const fetchCalls = [];
   let nextTimerId = 1;
@@ -60,6 +60,21 @@ function harness(t, fetchImpl, { now = Date.UTC(2026, 0, 1) } = {}) {
   }
 
   const window = {};
+  const listeners = new Map();
+  window.navigator = { onLine };
+  window.addEventListener = (type, callback) => {
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type).add(callback);
+  };
+  window.removeEventListener = (type, callback) => {
+    listeners.get(type)?.delete(callback);
+  };
+  const setOnline = (nextOnLine) => {
+    window.navigator.onLine = nextOnLine;
+    const type = nextOnLine ? "online" : "offline";
+    for (const callback of listeners.get(type) || []) callback();
+  };
+  const listenerCount = (type) => listeners.get(type)?.size || 0;
   const context = vm.createContext({
     window,
     console,
@@ -89,6 +104,8 @@ function harness(t, fetchImpl, { now = Date.UTC(2026, 0, 1) } = {}) {
   return {
     timers,
     fetchCalls,
+    setOnline,
+    listenerCount,
     start(onPayload = () => {}, onError = undefined) {
       stream = window.createLiveEventStream("/api/events", onPayload, onError);
       return stream;
@@ -167,6 +184,76 @@ test("malformed Retry-After values fall back to local backoff", async (t) => {
     await waitFor(() => h.timers.size === 1, `malformed Retry-After timer for ${value}`);
     assert.equal(h.timers.values().next().value.delay, 3000, JSON.stringify(value));
   }
+});
+
+test("an initially offline stream waits for the online event", async (t) => {
+  const h = harness(t, () => streamResponse({
+    chunks: [() => new Promise(() => {})],
+  }), { onLine: false });
+  h.start();
+  await sleep(20);
+  assert.equal(h.fetchCalls.length, 0, "offline stream must not start fetching");
+  assert.equal(h.listenerCount("online"), 1);
+  assert.equal(h.listenerCount("offline"), 1);
+
+  h.setOnline(true);
+  await waitFor(() => h.fetchCalls.length === 1, "initial online reconnect");
+});
+
+test("offline aborts the active request and online reconnects once", async (t) => {
+  const signals = [];
+  const h = harness(t, (url, init) => {
+    signals.push(init.signal);
+    return streamResponse({ chunks: [() => new Promise(() => {})] });
+  });
+  const stream = h.start();
+  await waitFor(() => h.fetchCalls.length === 1, "active request");
+  h.setOnline(false);
+  assert.equal(signals[0].aborted, true, "offline must abort the active request");
+
+  h.setOnline(true);
+  await waitFor(() => h.fetchCalls.length === 2, "online replacement request");
+  await sleep(20);
+  assert.equal(h.fetchCalls.length, 2, "online event duplicated the reconnect");
+  stream.close();
+  assert.equal(h.listenerCount("online"), 0);
+  assert.equal(h.listenerCount("offline"), 0);
+});
+
+test("a retry timer due while offline does not fetch until online", async (t) => {
+  const h = harness(t, () => { throw new Error("offline"); });
+  h.start();
+  await waitFor(() => h.timers.size === 1, "initial retry timer");
+  h.setOnline(false);
+  assert.equal(h.timers.size, 1, "offline must preserve the pending retry schedule");
+
+  await h.fireNextTimer();
+  assert.equal(h.fetchCalls.length, 1, "offline timer fired a fetch");
+  assert.equal(h.timers.size, 0);
+  h.setOnline(true);
+  await waitFor(() => h.fetchCalls.length === 2, "online fetch after due offline timer");
+  await waitFor(() => h.timers.size === 1, "next backoff after online failure");
+  assert.equal(h.timers.values().next().value.delay, 6000);
+});
+
+test("online does not bypass a pending Retry-After timer", async (t) => {
+  const h = harness(t, () => streamResponse({
+    status: 429,
+    headers: { "Retry-After": "42" },
+  }));
+  h.start();
+  await waitFor(() => h.timers.size === 1, "rate-limit timer");
+  assert.equal(h.timers.values().next().value.delay, 42000);
+
+  h.setOnline(false);
+  h.setOnline(true);
+  await sleep(20);
+  assert.equal(h.fetchCalls.length, 1, "online bypassed Retry-After");
+  assert.equal(h.timers.size, 1);
+  assert.equal(h.timers.values().next().value.delay, 42000);
+
+  await h.fireNextTimer();
+  await waitFor(() => h.fetchCalls.length === 2, "retry after the original delay");
 });
 
 test("a failed attempt is aborted before reconnecting", async (t) => {

@@ -18,6 +18,7 @@ class TestChromiumRegressions(unittest.TestCase):
         process connection is attempted. The reconnect case covers EOF, 429,
         authenticated retry, CRLF framing, and close cleanup. Real same-origin
         pages also verify cross-tab storage login, replacement and logout.
+        Browser network emulation covers offline pause and online reconnect.
         """
         modules_path = os.environ.get("TIKTOK_CHROMIUM_PATH")
         if not modules_path:
@@ -88,7 +89,7 @@ finally:
             )
             self.assertEqual(
                 completed.stdout.count("PASS real Chromium"),
-                6,
+                7,
                 msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
             )
             self.assertIn("Chromium version", completed.stdout)

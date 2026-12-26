@@ -31,9 +31,12 @@
     let controller = null;
     let retryTimer = null;
     let retryAttempt = 0;
+    const hasNetworkEvents = typeof window.addEventListener === "function" &&
+      typeof window.removeEventListener === "function";
+    let paused = hasNetworkEvents && window.navigator?.onLine === false;
 
     const scheduleReconnect = (error) => {
-      if (closed) return;
+      if (closed || paused) return;
       const retryAfterMs = error?.status === 429
         ? parseRetryAfter(error.retryAfter, Date.now())
         : null;
@@ -52,7 +55,10 @@
 
     const connect = async () => {
       if (closed) return;
+      // A timer that expires while offline is consumed without fetching. The
+      // online handler will reconnect after its original delay has elapsed.
       retryTimer = null;
+      if (paused) return;
       const attemptController = new AbortController();
       controller = attemptController;
       try {
@@ -73,7 +79,7 @@
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-        while (!closed) {
+        while (!closed && !paused) {
           const { done, value } = await reader.read();
           if (done) throw new Error("Event stream closed");
           buffer += decoder.decode(value, { stream: true });
@@ -99,6 +105,7 @@
         attemptController.abort();
         if (closed || !isCurrentAttempt) return;
         controller = null;
+        if (paused) return;
         if (typeof onError === "function") {
           try { onError(error); } catch { /* UI callbacks must not stop reconnect. */ }
         }
@@ -109,10 +116,36 @@
       }
     };
 
+    const handleOffline = () => {
+      if (closed) return;
+      paused = true;
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+      // Keep a pending retry timer. If it expires offline, connect() consumes
+      // it without fetching; an earlier online event must not shorten it.
+    };
+
+    const handleOnline = () => {
+      if (closed) return;
+      paused = false;
+      if (retryTimer === null && !controller) connect();
+    };
+
+    if (hasNetworkEvents) {
+      window.addEventListener("offline", handleOffline);
+      window.addEventListener("online", handleOnline);
+    }
+
     connect();
     return {
       close() {
         closed = true;
+        if (hasNetworkEvents) {
+          window.removeEventListener("offline", handleOffline);
+          window.removeEventListener("online", handleOnline);
+        }
         if (retryTimer !== null) {
           clearTimeout(retryTimer);
           retryTimer = null;

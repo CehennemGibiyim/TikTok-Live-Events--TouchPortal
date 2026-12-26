@@ -14,7 +14,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [windows-latest, macos-15, ubuntu-latest]
+        os:
+          - windows-latest
+          # PR-only Intel smoke avoids arm64 capacity; releases remain arm64.
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-15' }}
+          - ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4

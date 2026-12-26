@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import http.client
 import io
 import json
@@ -29,6 +30,16 @@ def make_client(test_case, db_path=None):
         test_case.addCleanup(tmpdir.cleanup)
         db_path = os.path.join(tmpdir.name, "stream.db")
     return plugin_main.TikTok_Client(db_path=db_path)
+
+
+@contextmanager
+def transaction_connection(connection):
+    """Preserve sqlite transaction semantics and close deterministically."""
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def make_user(nickname="Viewer", user_id=1001):
@@ -586,7 +597,7 @@ class TestDataSafety(RegressionTestCase):
         client = make_client(self)
         client.save_reward({"id": "song", "title": "Song", "cost": 100})
         client.add_loyalty_points("viewer", 100)
-        with client.db._lock, client.db._connect() as conn:
+        with client.db._lock, transaction_connection(client.db._connect()) as conn:
             conn.execute(
                 """
                 CREATE TRIGGER reject_redemption BEFORE INSERT ON reward_redemptions
@@ -643,7 +654,7 @@ class TestDataSafety(RegressionTestCase):
         reward = {"id": "free", "title": "Free", "cost": 1}
         client.db.save_reward(reward)
         # Insert directly to isolate queue ordering from loyalty balance setup.
-        with client.db._lock, client.db._connect() as conn:
+        with client.db._lock, transaction_connection(client.db._connect()) as conn:
             for index in range(105):
                 conn.execute(
                     """
@@ -669,7 +680,9 @@ class TestDataSafety(RegressionTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "queue.db")
             clients = [make_client(self, path), make_client(self, path)]
-            with clients[0].db._lock, clients[0].db._connect() as conn:
+            with clients[0].db._lock, transaction_connection(
+                clients[0].db._connect()
+            ) as conn:
                 conn.execute(
                     "INSERT INTO loyalty_rewards (reward_id, title, cost) VALUES ('free', 'Free', 1)"
                 )
@@ -713,7 +726,7 @@ class TestDataSafety(RegressionTestCase):
 
     def test_backup_export_has_no_500_user_or_100_session_cap(self):
         client = make_client(self)
-        with client.db._lock, client.db._connect() as conn:
+        with client.db._lock, transaction_connection(client.db._connect()) as conn:
             for index in range(505):
                 conn.execute(
                     "INSERT INTO loyalty_points (user_key, nickname, points) VALUES (?, ?, 1)",
@@ -735,7 +748,7 @@ class TestDataSafety(RegressionTestCase):
     def test_backup_export_uses_one_shared_read_snapshot(self):
         client = make_client(self)
         client.add_loyalty_points("viewer", 10)
-        with sqlite3.connect(client.db.db_path) as conn:
+        with transaction_connection(sqlite3.connect(client.db.db_path)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
 
         first_read = threading.Event()

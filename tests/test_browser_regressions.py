@@ -38,7 +38,8 @@ class TestBrowserRegressions(unittest.TestCase):
             0,
             msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
-        self.assertIn("# pass 7", completed.stdout)
+        # Accept both Node's TAP and spec reporter summaries.
+        self.assertRegex(completed.stdout, r"(?:#|ℹ)\s+pass 23\b")
 
 
 if __name__ == "__main__":

@@ -14,11 +14,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os:
-          - windows-latest
-          # PR-only Intel smoke avoids arm64 capacity; releases remain arm64.
-          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-15' }}
-          - ubuntu-latest
+        # PRs validate both Mac architectures. Release/manual runs retain the
+        # existing single arm64 Mac build rather than publishing an extra artifact.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest","macos-26-intel","macos-15","ubuntu-latest"]' || '["windows-latest","macos-15","ubuntu-latest"]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +64,31 @@ jobs:
       - name: Build tpp using tppbuild
         run: |
           python3 "./build.py"
+
+      - name: Verify macOS arm64 runner and artifact
+        if: matrix.os == 'macos-15'
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_arch="$(uname -m)"
+          printf 'Runner architecture: %s\n' "$runner_arch"
+          test "$runner_arch" = "arm64"
+
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf "$temp_dir"' EXIT
+          executable="$(
+            python3 - "$temp_dir" <<'PY'
+          from pathlib import Path
+          import sys
+          from scripts.smoke_artifact import extract_artifact, find_artifact
+
+          executable, _ = extract_artifact(find_artifact(), Path(sys.argv[1]))
+          print(executable)
+          PY
+          )"
+          description="$(file -b "$executable")"
+          printf 'Packaged executable: %s\n' "$description"
+          grep -q 'arm64' <<<"$description"
 
       - name: Smoke test packaged artifact
         run: |

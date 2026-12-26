@@ -93,9 +93,20 @@ Optional isolated compatibility checks (test dependencies are not added to the p
 python3 -m pip install --target /tmp/tiktok-v7-packages TikTokLive==7.0.1
 TIKTOK_V7_TEST_PATH=/tmp/tiktok-v7-packages python3 -m unittest -v tests.test_tiktok_v7_compat
 
+# SSE reconnect/parser checks: numeric and all HTTP-date Retry-After forms,
+# malformed-header fallback, backoff, CRLF frames and close cleanup.
+node --test tests/sse_reconnect_regressions.mjs
+
+# Actual dashboard/overlay scripts in jsdom, including stale-401, cross-tab
+# storage and pre-event auth races. CI runs this same isolated check.
+npm install --prefix /tmp/tiktok-jsdom --no-audit --no-fund jsdom@26.1.0
+TIKTOK_JSDOM_PATH=/tmp/tiktok-jsdom/node_modules/jsdom python3 -m unittest -v tests.test_browser_regressions
+
 # Actual dashboard/overlay HTML and JS in real Chromium, with local HTTP/SSE mocks.
-# Requires Node.js 22.17+; this does not launch or certify an OBS process.
-npm install --prefix /tmp/tiktok-chromium playwright-core@1.66.1 @sparticuz/chromium@158.0.1
+# Covers auth, cross-tab storage sync, overlay restart, EOF/429 reconnect,
+# authenticated retry and CRLF frames. Node.js 22.17+; CI runs this too.
+# No OBS process is launched or certified.
+npm install --prefix /tmp/tiktok-chromium --no-audit --no-fund playwright-core@1.66.1 @sparticuz/chromium@158.0.1
 TIKTOK_CHROMIUM_PATH=/tmp/tiktok-chromium/node_modules python3 -m unittest -v tests.test_chromium_regressions
 
 # Deterministic proxy resolver differential/fuzz checks; no nginx required.
@@ -107,6 +118,6 @@ python3 -m unittest -v tests.test_proxy_fuzz
 TIKTOK_NGINX_BINARY=/usr/sbin/nginx python3 -m unittest -v tests.test_proxy_integration.TestRealNginxProxyIntegration
 ```
 
-GitHub Actions'daki `test-and-validate` job'u Ubuntu nginx kurarak aynı hedefli sınıfı çalıştırır; varsayılan local test discovery'nin mevcut skip davranışı korunur.
+GitHub Actions'daki `test-and-validate` job'u izole jsdom ve gerçek Chromium kurarak browser regresyonlarını, Ubuntu nginx kurarak da aynı hedefli proxy sınıfını çalıştırır; env değişkenleri verilmediğinde local test discovery'nin mevcut skip davranışı korunur.
 
 Production remains on TikTokLive 5.0.8 / pyee 11.0.0. TikTokLive 7.0.1 requires pyee 13.0.1, while TouchPortal-API 1.7.10 still imports `ExecutorEventEmitter` from the pyee root export removed in pyee 13. TikTokLive 6.5.3 accepts pyee 11 but removes `TikTokLive.types`, so it is not a drop-in upgrade either. The v7 probe must not be treated as full plugin v7 certification. Browser tests use a temporary SQLite database and never require the real `data/stream_data.db`.

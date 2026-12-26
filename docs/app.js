@@ -8,11 +8,14 @@
   let eventSource = null;
   let statusRefreshTimer = null;
   let apiToken = localStorage.getItem(TOKEN_KEY) || "";
+  let authGeneration = 0;
+  let authIntentGeneration = 0;
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async (input, init = {}) => {
     const urlStr = typeof input === "string" ? input : input?.url || "";
     const requestToken = apiToken;
+    const requestGeneration = authGeneration;
     let requestInit = init;
     if (requestToken && urlStr.includes("/api/")) {
       const headers = new Headers(init.headers || {});
@@ -29,11 +32,15 @@
     } else if (
       response.status === 401 &&
       requestToken &&
+      requestGeneration === authGeneration &&
       apiToken === requestToken &&
+      localStorage.getItem(TOKEN_KEY) === requestToken &&
       !urlStr.includes("/api/auth")
     ) {
       // A late response for an old request must not erase a newly verified
-      // token. Stop authenticated SSE reconnects before asking for a new login.
+      // token, even when the replacement login reused the same credential.
+      // Stop authenticated SSE reconnects before asking for a new login.
+      authGeneration += 1;
       apiToken = "";
       localStorage.removeItem(TOKEN_KEY);
       if (eventSource) {
@@ -2819,6 +2826,19 @@
     e.preventDefault();
     const tok = (els.apiTokenInput?.value || "").trim();
     if (!tok) return;
+    const intentGeneration = ++authIntentGeneration;
+    const authGenerationAtSubmit = authGeneration;
+    const sharedTokenAtSubmit = localStorage.getItem(TOKEN_KEY);
+    const isStaleAuthIntent = () => {
+      if (intentGeneration !== authIntentGeneration) return true;
+      const sharedToken = localStorage.getItem(TOKEN_KEY);
+      // Shared storage changes before the receiving tab's storage event runs.
+      // A local background 401 also removes the old token, but increments the
+      // auth generation; that must not cancel an otherwise valid new login.
+      return sharedToken !== sharedTokenAtSubmit && (
+        sharedToken !== null || authGeneration === authGenerationAtSubmit
+      );
+    };
     const submitButton = els.authForm?.querySelector("button");
     if (submitButton) submitButton.disabled = true;
     try {
@@ -2827,9 +2847,16 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token: tok }),
       });
+      // A different tab may have completed a newer login while this request
+      // was pending. Never let the stale response overwrite that credential.
+      if (isStaleAuthIntent()) return;
       if (resp.ok) {
         // Never persist an unverified credential: the fetch wrapper would
         // otherwise replay it in background requests and consume the limit.
+        // A successful login starts a new auth epoch even when it reuses the
+        // same credential, so late responses from the previous session cannot
+        // revoke the replacement session or its stream.
+        authGeneration += 1;
         apiToken = tok;
         localStorage.setItem(TOKEN_KEY, tok);
         els.authBanner?.classList.add("hidden");
@@ -2838,9 +2865,19 @@
         showToast("API Token doğrulandı!");
       } else {
         const data = await resp.json().catch(() => ({}));
+        if (isStaleAuthIntent()) return;
         if (resp.status === 401 && apiToken === tok) {
+          // Re-authenticating the current credential failed, so this is a
+          // revocation rather than a rejected alternative login. Retire the
+          // local stream too; otherwise its reader can retry anonymously.
+          authGeneration += 1;
           apiToken = "";
           localStorage.removeItem(TOKEN_KEY);
+          if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+          }
+          els.authBanner?.classList.remove("hidden");
         }
         if (resp.status === 429) {
           const retry = Number(resp.headers.get("Retry-After") || data.retryAfter || 0);
@@ -2851,7 +2888,7 @@
         }
       }
     } catch {
-      showToast("Token doğrulanamadı.");
+      if (!isStaleAuthIntent()) showToast("Token doğrulanamadı.");
     } finally {
       if (submitButton) submitButton.disabled = false;
     }
@@ -3010,6 +3047,31 @@
       }
     } catch {
       showToast("Geçersiz JSON yedek dosyası.");
+    }
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key !== TOKEN_KEY && event.key !== null) return;
+    if (event.storageArea && event.storageArea !== window.localStorage) return;
+
+    // Storage events arrive only in other documents. Treat the newest shared
+    // credential as a new auth epoch and invalidate both old requests and any
+    // login form response that is still pending in this tab.
+    authIntentGeneration += 1;
+    const nextToken = localStorage.getItem(TOKEN_KEY) || "";
+    if (nextToken === apiToken) return;
+    authGeneration += 1;
+    apiToken = nextToken;
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (apiToken) {
+      els.authBanner?.classList.add("hidden");
+      startSSE();
+      scheduleStatusRefresh();
+    } else {
+      els.authBanner?.classList.remove("hidden");
     }
   });
 

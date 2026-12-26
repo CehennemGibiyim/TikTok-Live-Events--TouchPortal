@@ -37,13 +37,17 @@ function streamResponse({ status = 200, headers = {}, chunks = [] } = {}) {
   };
 }
 
-function harness(t, fetchImpl) {
+function harness(t, fetchImpl, { now = Date.UTC(2026, 0, 1) } = {}) {
   const timers = new Map();
   const fetchCalls = [];
   let nextTimerId = 1;
   let stream = null;
   const math = Object.create(Math);
   math.random = () => 0;
+  const TestDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
 
   class TestAbortController {
     constructor() {
@@ -61,6 +65,7 @@ function harness(t, fetchImpl) {
     console,
     TextDecoder,
     AbortController: TestAbortController,
+    Date: TestDate,
     Math: math,
     setTimeout(callback, delay) {
       const id = nextTimerId++;
@@ -110,13 +115,58 @@ test("failed connections use capped exponential backoff", async (t) => {
 });
 
 test("429 honors Retry-After instead of the default retry delay", async (t) => {
+  for (const [value, expected] of [["42", 42000], ["0", 1000]]) {
+    const h = harness(t, () => streamResponse({
+      status: 429,
+      headers: { "Retry-After": value },
+    }));
+    h.start();
+    await waitFor(() => h.timers.size === 1, `rate-limited reconnect timer for ${value}`);
+    assert.equal(h.timers.values().next().value.delay, expected);
+  }
+});
+
+test("429 honors every HTTP-date Retry-After format", async (t) => {
+  const now = Date.UTC(2026, 0, 1);
+  const dates = [
+    "Thu, 01 Jan 2026 00:00:42 GMT",
+    "Thursday, 01-Jan-26 00:00:42 GMT",
+    "Thu Jan  1 00:00:42 2026",
+  ];
+  for (const value of dates) {
+    const h = harness(t, () => streamResponse({
+      status: 429,
+      headers: { "Retry-After": value },
+    }), { now });
+    h.start();
+    await waitFor(() => h.timers.size === 1, `HTTP-date reconnect timer for ${value}`);
+    assert.equal(h.timers.values().next().value.delay, 42000);
+  }
+});
+
+test("a past HTTP-date uses the minimum reconnect delay", async (t) => {
+  const now = Date.UTC(2026, 0, 1);
+  const value = new Date(now - 42000).toUTCString();
   const h = harness(t, () => streamResponse({
     status: 429,
-    headers: { "Retry-After": "42" },
-  }));
+    headers: { "Retry-After": value },
+  }), { now });
   h.start();
-  await waitFor(() => h.timers.size === 1, "rate-limited reconnect timer");
-  assert.equal(h.timers.values().next().value.delay, 42000);
+  await waitFor(() => h.timers.size === 1, "past HTTP-date reconnect timer");
+  assert.equal(h.timers.values().next().value.delay, 1000);
+});
+
+test("malformed Retry-After values fall back to local backoff", async (t) => {
+  const values = ["not-a-date", " ", "1.5", "-1", "2026-01-01T00:00:42Z"];
+  for (const value of values) {
+    const h = harness(t, () => streamResponse({
+      status: 429,
+      headers: { "Retry-After": value },
+    }));
+    h.start();
+    await waitFor(() => h.timers.size === 1, `malformed Retry-After timer for ${value}`);
+    assert.equal(h.timers.values().next().value.delay, 3000, JSON.stringify(value));
+  }
 });
 
 test("a failed attempt is aborted before reconnecting", async (t) => {

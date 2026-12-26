@@ -93,6 +93,10 @@ Optional isolated compatibility checks (test dependencies are not added to the p
 python3 -m pip install --target /tmp/tiktok-v7-packages TikTokLive==7.0.1
 TIKTOK_V7_TEST_PATH=/tmp/tiktok-v7-packages python3 -m unittest -v tests.test_tiktok_v7_compat
 
+# SSE reconnect/parser checks: numeric and all HTTP-date Retry-After forms,
+# malformed-header fallback, backoff, CRLF frames and close cleanup.
+node --test tests/sse_reconnect_regressions.mjs
+
 # Actual dashboard/overlay scripts in jsdom, including stale-401, cross-tab
 # storage and pre-event auth races. CI runs this same isolated check.
 npm install --prefix /tmp/tiktok-jsdom --no-audit --no-fund jsdom@26.1.0

@@ -1,4 +1,28 @@
 (() => {
+  const HTTP_DATE_PATTERNS = [
+    // IMF-fixdate: Thu, 01 Jan 2026 00:00:42 GMT
+    /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/,
+    // Obsolete RFC850 date, still required for HTTP-date recipients.
+    /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/,
+    // Obsolete asctime date: Thu Jan  1 00:00:42 2026
+    /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:\d{2}| \d) \d{2}:\d{2}:\d{2} \d{4}$/,
+  ];
+
+  const parseRetryAfter = (value, now) => {
+    if (typeof value !== "string") return null;
+    const normalized = value.trim();
+    if (!normalized) return null;
+    if (/^\d+$/.test(normalized)) {
+      const delay = Number(normalized) * 1000;
+      return Number.isFinite(delay) ? delay : null;
+    }
+    // Date.parse alone accepts non-HTTP forms such as ISO timestamps and
+    // even strings like "1.5". Check the wire format before using it.
+    if (!HTTP_DATE_PATTERNS.some((pattern) => pattern.test(normalized))) return null;
+    const date = Date.parse(normalized);
+    return Number.isFinite(date) ? Math.max(0, date - now) : null;
+  };
+
   // EventSource cannot send X-API-Token.  This small fetch reader keeps the same
   // SSE wire format while allowing the dashboard's authenticated fetch wrapper
   // to attach the current token on every initial request and reconnect.
@@ -10,17 +34,14 @@
 
     const scheduleReconnect = (error) => {
       if (closed) return;
-      const retryAfter = Number(error?.retryAfter);
-      const hasRetryAfter = error?.status === 429 &&
-        error?.retryAfter !== null &&
-        error?.retryAfter !== "" &&
-        Number.isFinite(retryAfter) &&
-        retryAfter >= 0;
+      const retryAfterMs = error?.status === 429
+        ? parseRetryAfter(error.retryAfter, Date.now())
+        : null;
       let delay;
-      if (hasRetryAfter) {
+      if (retryAfterMs !== null) {
         // A server-provided delay is a minimum, not something to cap or replace
         // with our local backoff. Jitter avoids simultaneous overlay reconnects.
-        delay = Math.max(1000, retryAfter * 1000) + Math.floor(Math.random() * 1000);
+        delay = Math.max(1000, retryAfterMs) + Math.floor(Math.random() * 1000);
       } else {
         const backoff = Math.min(30000, 3000 * (2 ** retryAttempt));
         retryAttempt += 1;

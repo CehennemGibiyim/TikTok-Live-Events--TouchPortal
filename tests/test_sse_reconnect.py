@@ -24,7 +24,7 @@ class TestSSEReconnectRegressions(unittest.TestCase):
             msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
         # Node's default reporter is TAP on some versions and spec on others.
-        self.assertRegex(completed.stdout, r"(?:#|ℹ)\s+pass 7\b")
+        self.assertRegex(completed.stdout, r"(?:#|ℹ)\s+pass 10\b")
 
 
 if __name__ == "__main__":

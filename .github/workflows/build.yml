@@ -4,7 +4,8 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-  
+  pull_request:
+
 permissions:
   contents: write
 
@@ -13,11 +14,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os:
+          - windows-latest
+          # PR-only Intel smoke avoids arm64 capacity; releases remain arm64.
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-15' }}
+          - ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
-      - name: Run build on ${{ matrix.os }}
+      - name: Set up Python 3.11 on ${{ matrix.os }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -27,16 +32,47 @@ jobs:
           python3 -m pip install --upgrade pip
           pip3 install -r "requirements.txt"
 
-      - name: Run tests and validate entry.tp
+      - name: Run unit tests
+        id: unit-tests
         run: |
-          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s tests -v 2> unit-tests.log
+
+      - name: Show unit test output
+        if: always() && (steps.unit-tests.outcome == 'success' || steps.unit-tests.outcome == 'failure')
+        env:
+          UNIT_TEST_OUTCOME: ${{ steps.unit-tests.outcome }}
+        run: |
+          python3 -c "
+          import os
+          from pathlib import Path
+          path = Path('unit-tests.log')
+          text = path.read_text(encoding='utf-8', errors='replace') if path.exists() else ''
+          print(text, end='')
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          failed = os.environ.get('UNIT_TEST_OUTCOME') == 'failure'
+          if summary and failed:
+              with open(summary, 'a', encoding='utf-8') as stream:
+                  stream.write('\n## Unit test output\n~~~text\n' + text + '\n~~~\n')
+          if failed and text.strip():
+              message = text.strip()[-3500:]
+              message = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print('::error::' + message)
+          "
+
+      - name: Validate entry.tp
+        run: |
           tppsdk -v entry.tp
 
       - name: Build tpp using tppbuild
         run: |
           python3 "./build.py"
 
+      - name: Smoke test packaged artifact
+        run: |
+          python3 "./scripts/smoke_artifact.py"
+
       - name: Upload tpp for ${{ matrix.os}}
+        if: github.event_name != 'pull_request'
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}

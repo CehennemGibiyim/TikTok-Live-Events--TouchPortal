@@ -54,7 +54,7 @@ Connect to a TikTok Live Stream & Receive Events and Full Chat Details
 ## GitHub Actions Otomasyonu
 - **`.github/workflows/ci.yml`:** Her push ve PR'da Python testlerini, `entry.tp` doğrulamasını ve `docs/data/plugin-catalog.json` güncel kontrolünü çalıştırır.
 - **`.github/workflows/pages.yml`:** Python ile `scripts/generate_web_data.py` çalıştırıp `docs/` arayüzünü GitHub Pages'e yayınlar.
-- **`.github/workflows/build.yml`:** Windows, macOS ve Linux için `.tpp` eklenti paketlerini derler.
+- **`.github/workflows/build.yml`:** Windows, macOS ve Linux için `.tpp` paketlerini derler; PR/release/manual çalıştırmalarda paketlenen executable'ı izole DB ve fake local TouchPortal peer ile smoke-test eder. PR çalıştırmaları release'a upload yapmaz.
 
 ### Dashboard Rate Limit & Reverse Proxy
 Dashboard auth, explicit olarak hatalı ve boş olmayan kimlik bilgilerini IP başına **15 dakikada 5 deneme** ile sınırlar; boş/eksik token deneme bütçesi tüketmez. Süresi dolan IP kayıtları sonraki limiter aktivitesinde temizlenir.
@@ -80,7 +80,10 @@ tppsdk -v entry.tp
 python3 scripts/generate_web_data.py
 python3 web_server.py --port 8080
 python3 build.py
+python3 scripts/smoke_artifact.py
 ```
+
+`smoke_artifact.py` çalışma dizininde tam olarak bir `.tpp` bekler (veya `--tpp PATH` alır). Paketi geçici dizine açar, executable `--help` ve `--web` modlarını fake local TouchPortal pair/closePlugin ile çalıştırır; health, HTML ve catalog yanıtlarını doğrular. Fake peer için `127.0.0.1:12136` boş olmalıdır; gerçek TouchPortal açıkken çalıştırmayın. Bu kontrol gerçek TikTok, OBS veya TouchPortal bağlantısı ya da sertifikasyonu anlamına gelmez.
 
 Optional isolated compatibility checks (test dependencies are not added to the plugin):
 

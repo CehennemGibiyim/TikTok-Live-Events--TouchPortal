@@ -38,7 +38,7 @@ class TestBrowserRegressions(unittest.TestCase):
             0,
             msg=f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
-        self.assertIn("# pass 7", completed.stdout)
+        self.assertIn("# pass 11", completed.stdout)
 
 
 if __name__ == "__main__":

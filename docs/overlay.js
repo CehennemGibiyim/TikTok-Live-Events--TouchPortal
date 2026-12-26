@@ -1,14 +1,43 @@
 (() => {
+  let eventSource = null;
+  let initGeneration = 0;
+
+  function closeEventSource() {
+    if (!eventSource) return;
+    const closing = eventSource;
+    eventSource = null;
+    closing.close();
+  }
+
   const originalFetch = window.fetch.bind(window);
-  window.fetch = (input, init = {}) => {
+  window.fetch = async (input, init = {}) => {
     const urlStr = typeof input === "string" ? input : input?.url || "";
-    const token = localStorage.getItem("tiktoklive_api_token") || "";
-    if (token && urlStr.includes("/api/")) {
+    const requestToken = localStorage.getItem("tiktoklive_api_token") || "";
+    const requestGeneration = initGeneration;
+    let requestInit = init;
+    if (requestToken && urlStr.includes("/api/")) {
       const headers = new Headers(init.headers || {});
-      if (!headers.has("X-API-Token")) headers.set("X-API-Token", token);
-      return originalFetch(input, { ...init, headers });
+      if (!headers.has("X-API-Token")) headers.set("X-API-Token", requestToken);
+      requestInit = { ...init, headers };
     }
-    return originalFetch(input, init);
+    const response = await originalFetch(input, requestInit);
+    if (
+      response.status === 401 &&
+      urlStr.includes("/api/") &&
+      requestToken &&
+      requestGeneration === initGeneration &&
+      localStorage.getItem("tiktoklive_api_token") === requestToken &&
+      !urlStr.includes("/api/auth")
+    ) {
+      // Only the current init may revoke its credential. Starting an init
+      // invalidates requests belonging to the stream it replaces, so a late
+      // response cannot close a replacement or erase a reused token.
+      initGeneration += 1;
+      localStorage.removeItem("tiktoklive_api_token");
+      closeEventSource();
+      scheduleInitRetry();
+    }
+    return response;
   };
 
   const params = new URLSearchParams(window.location.search);
@@ -120,7 +149,6 @@
   let wheelHideTimer = null;
   let customAlertTimer = null;
   let refreshTimer = null;
-  let eventSource = null;
   let audioCtx = null;
 
   // Lightweight particle confetti / emoji burst
@@ -651,12 +679,15 @@
   }
 
   async function init() {
+    const generation = ++initGeneration;
     let connected = false;
     let authRequired = false;
     for (const candidate of [apiBase, "."]) {
       try {
         const r = await fetch(`${candidate}/api/health`, { cache: "no-store" });
+        if (generation !== initGeneration) return;
         const health = r.ok ? await r.json() : null;
+        if (generation !== initGeneration) return;
         if (health?.ok) {
           apiBase = candidate;
           connected = true;
@@ -664,10 +695,12 @@
           break;
         }
       } catch {
+        if (generation !== initGeneration) return;
         // try next
       }
     }
 
+    if (generation !== initGeneration) return;
     if (!connected) {
       if (params.get("demo") === "1") {
         renderSnapshot({
@@ -691,22 +724,38 @@
       clearTimeout(initRetryTimer);
       initRetryTimer = null;
     }
-    const token = localStorage.getItem("tiktoklive_api_token") || "";
+    let token = localStorage.getItem("tiktoklive_api_token") || "";
     if (authRequired && !token) {
       // OBS has no login form. Retry so a token added by the dashboard can be
       // picked up later, but never open an anonymous authenticated stream.
+      closeEventSource();
       scheduleInitRetry();
       return;
     }
     try {
       const st = await fetch(`${apiBase}/api/status`, { cache: "no-store" });
-      if (st.ok) renderSnapshot(await st.json());
+      if (generation !== initGeneration) return;
+      if (st.ok) {
+        const snapshot = await st.json();
+        if (generation !== initGeneration) return;
+        renderSnapshot(snapshot);
+      }
     } catch {
+      if (generation !== initGeneration) return;
       scheduleInitRetry();
       return;
     }
 
-    if (eventSource) eventSource.close();
+    if (generation !== initGeneration) return;
+    // The status request may have revoked the old token or completed a newer
+    // login. Re-read it before deciding whether any stream may be opened.
+    token = localStorage.getItem("tiktoklive_api_token") || "";
+    if (authRequired && !token) {
+      closeEventSource();
+      scheduleInitRetry();
+      return;
+    }
+    closeEventSource();
     const onPayload = (payload) => {
       if (payload.type === "snapshot") {
         renderSnapshot(payload.snapshot);
